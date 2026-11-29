@@ -1,7 +1,8 @@
 import { Router } from 'express';
 import { getDb }  from '../db.js';
 import { resolveSignup } from '../lib/signup.js';
-import { hasStarted, publicSignup, countUsedPlayers } from '../lib/registrations.js';
+import { hasStarted, publicSignup, countUsedPlayers, viewerSeed } from '../lib/registrations.js';
+import { optionalAuth } from '../middleware/auth.js';
 import { PLAYER_PLANS, ORGANIZER_PLANS } from '../lib/planCatalog.js';
 import { normalizeLive } from '../lib/live.js';
  
@@ -10,12 +11,14 @@ const router = Router();
 const onlineOnlyIfConnected = (signup, connected) => ({ ...signup, online: signup.online && connected === true });
  
 // GET /api/readonly/:tournamentId  — endpoint público sin autenticación
-router.get('/:tournamentId', async (req, res, next) => {
+router.get('/:tournamentId', optionalAuth, async (req, res, next) => {
   try {
     const sql = getDb();
     const { tournamentId } = req.params;
- 
-    const [tournament] = await sql`
+    const viewerId = req.user?.id ?? null;
+
+    // Todo sale en una sola ronda: cada consulta es un viaje a São Paulo.
+    const [[tournament], pairs, matches, scheduled, fechas, tpPlayers, prizesTodos, used, viewer] = await Promise.all([sql`
       SELECT t.*, u.username AS owner_username,
              u.name          AS owner_name,
              u.avatar_url    AS owner_avatar_url,
@@ -54,41 +57,42 @@ router.get('/:tournamentId', async (req, res, next) => {
       JOIN   users  u ON u.id = g.user_id
       LEFT   JOIN clubs c ON c.id = t.club_id
       WHERE  t.id = ${tournamentId}
-    `;
-    if (!tournament) return res.status(404).json({ error: 'Torneo no encontrado' });
- 
-    const pairs = await sql`SELECT * FROM pairs WHERE tournament_id = ${tournamentId} ORDER BY id`;
- 
-    const matches = await sql`
+    `,
+    sql`SELECT * FROM pairs WHERE tournament_id = ${tournamentId} ORDER BY id`,
+    sql`
       SELECT * FROM matches
       WHERE tournament_id = ${tournamentId}
       ORDER BY created_at DESC
-    `;
-
-    // El fixture es lo que el espectador viene a mirar antes de que empiece:
-    // contra quién juega y en qué cancha.
-    const scheduled = await sql`
+    `,
+    // El fixture es lo que el espectador viene a mirar antes de que empiece.
+    sql`
       SELECT *, scheduled_date::text AS scheduled_date
       FROM scheduled_matches
       WHERE tournament_id = ${tournamentId}
       ORDER BY scheduled_at NULLS LAST, round NULLS LAST, position, created_at
-    `;
-
-    // Las fechas de una liga en varios días (vacío en el resto).
-    const fechas = await sql`
+    `,
+    sql`
       SELECT id, tournament_id, number, start_date::text AS start_date, end_date::text AS end_date, created_at
       FROM tournament_fechas WHERE tournament_id = ${tournamentId} ORDER BY number
-    `;
- 
-    // Canonical player list from tournament_players table
-    const tpPlayers = await sql`
+    `,
+    sql`
       SELECT p.id, p.name, u.name AS linked_name, u.username AS linked_username, u.avatar_url AS linked_avatar_url, u.category AS linked_category,
              (s.id IS NOT NULL) AS is_premium
       FROM   players p
       INNER JOIN tournament_players tp ON tp.player_id = p.id AND tp.tournament_id = ${tournamentId}
       LEFT  JOIN users u ON u.id = p.user_id
       LEFT  JOIN subscriptions s ON s.user_id = u.id AND s.status = 'active' AND s.plan = ANY(${PLAYER_PLANS})
-    `;
+    `,
+    sql`
+      SELECT id, kind, cup, place, title, description, winner_pair_id, winner_player_id, position
+      FROM tournament_prizes WHERE tournament_id = ${tournamentId} ORDER BY position, created_at`,
+    countUsedPlayers(sql, tournamentId),
+    viewerId ? viewerSeed(sql, tournamentId, viewerId) : null,
+    ]);
+    if (!tournament) return res.status(404).json({ error: 'Torneo no encontrado' });
+    // Con sesión la respuesta lleva al que mira: no se comparte en caché.
+    res.vary('Cookie');
+    if (viewer) res.set('Cache-Control', 'private, no-cache');
 
     // Backward-compat: also include any players from matches/pairs not in tournament_players
     const tpIds = new Set(tpPlayers.map((p) => p.id));
@@ -123,9 +127,7 @@ router.get('/:tournamentId', async (req, res, next) => {
     const copa = tournament.format === 'copa' ? {
       copa_config:   tournament.copa_config ?? null,
       bracket_plata: tournament.bracket_plata ?? null,
-      prizes: await sql`
-        SELECT id, kind, cup, place, title, description, winner_pair_id, winner_player_id, position
-        FROM tournament_prizes WHERE tournament_id = ${tournamentId} ORDER BY position, created_at`,
+      prizes: prizesTodos,
     } : {};
 
     res.json({
@@ -176,7 +178,7 @@ router.get('/:tournamentId', async (req, res, next) => {
         signup_closes_at:     tournament.group_signup_closes_at,
         rules:                tournament.group_rules,
       }, tournament.owner_profile), tournament.owner_mp_connected), {
-        format: tournament.format, used: await countUsedPlayers(sql, tournamentId), organizerPlan: tournament.group_owner_is_premium,
+        format: tournament.format, used, organizerPlan: tournament.group_owner_is_premium,
       }),
       // El plantel queda oculto hasta que empieza el torneo (Fabri, 2026-11-09).
       players:           rosterHidden ? [] : players,
@@ -186,6 +188,7 @@ router.get('/:tournamentId', async (req, res, next) => {
       fechas,
       roster_hidden:     rosterHidden,
       ...copa,
+      ...(viewer ? { viewer } : {}),
     });
   } catch (err) { next(err); }
 });

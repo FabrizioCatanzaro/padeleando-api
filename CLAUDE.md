@@ -267,6 +267,7 @@ Route sizes are uneven on purpose: `groups.js` (~1.2k lines) and `tournaments.js
 
 ### HTTP behavior
 
+- **`GET /tournaments/:id` and `GET /readonly/:id` run every query in one `Promise.all`** (the removed players that only matches reference are a second round, when there are any). They used to chain 8 to 10 awaits. With a session both add `viewer` (`registration`: status, kind and partner name; `in_tournament`; `can_manage`) from `lib/registrations.js#viewerSeed`, so the registration card is right on the first paint; `/readonly` then answers `private, no-cache` with `Vary: Cookie`.
 - **Cache policy is centralized in `index.js`**, not per route. Public read surfaces (`/api/home`, `/api/readonly`, `/api/groups/search`, `/api/groups/nearby`, `/api/clubs`) get `public, max-age=10, stale-while-revalidate=60`; session/sensitive surfaces (`/api/auth`, `/api/subscriptions`, `/api/admin`, `/api/notifications`, `/api/invitations`, `/api/emails`) get `no-store`; everything else gets `private, no-cache` so Express's ETag can still answer 304 (the spectator view polls). Non-GET is always `no-store`. Adding a route means checking which list it belongs in.
 - **Bodiless mutations send no `Content-Type`** to avoid a CORS preflight, so `express.json()` skips them and Express 5 leaves `req.body === undefined`. A global middleware normalizes it to `{}` — don't add per-route guards for this.
 - The Resend inbound webhook needs the raw body for its svix signature, so its `express.raw()` parser is mounted **before** the global `express.json()`.
