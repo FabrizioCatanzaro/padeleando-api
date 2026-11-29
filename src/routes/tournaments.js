@@ -89,6 +89,7 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
              g.signup_capacity_unit AS group_signup_capacity_unit,
              g.signup_closes_at     AS group_signup_closes_at,
              g.rules                AS group_rules,
+             (SELECT ph.url FROM tournament_photos ph WHERE ph.tournament_id = t.id AND ph.is_cover ORDER BY ph.created_at DESC LIMIT 1) AS cover_url,
              json_build_object('whatsapp', CASE WHEN ow.whatsapp_public THEN ow.whatsapp END, 'instagram', ow.instagram) AS owner_profile,
              (ow.mp_connected_at IS NOT NULL) AS owner_mp_connected,
              c.name          AS club_name,
