@@ -10,7 +10,7 @@ The **React frontend lives in a separate repo** (`c:\Users\Fabry\Programacion\pa
 
 ## Current Status (updated 2026-11-28)
 
-- **In progress: Vista del torneo** — branch `feat/torneo-vista` (both repos), stage 1 of 7 done: the live match lives on the server (see [En vivo](#en-vivo)). Plan: Project doc `claude/torneo-vista-plan.md`. Mockups: https://claude.ai/artifact/PV5BG3fPkNN1TXBDZyN9We. Schema tested on the Neon branch `torneo-vista-dev`.
+- **In progress: Vista del torneo** — branch `feat/torneo-vista` (both repos), stages 1 to 3 of 7 done: the live match lives on the server (see [En vivo](#en-vivo)). Plan: Project doc `claude/torneo-vista-plan.md`. Mockups: https://claude.ai/artifact/PV5BG3fPkNN1TXBDZyN9We. Schema tested on the Neon branch `torneo-vista-dev`.
 - **In progress: Perfil de club** — branch `feat/club-perfil` (both repos), pending the real test. Services, email, floor color, gallery, follows, the Resumen data in `GET /clubs/:id/events` and bookings after midnight (see [Perfil de club](#perfil-de-club)). Schema tested on the Neon branch `club-perfil-dev`.
 - **In progress: Cards de torneo** — branch `feat/cards-torneo` (both repos). Photo, level and organizer on every tournament card, plus `GET /api/home/calendar` (see [Portada del visitante](#portada-del-visitante)).
 - **In progress: Home público** — branch `feat/home-publico` (both repos). `GET /api/home` adds champions and open friendlies for the new visitor landing (see [Portada del visitante](#portada-del-visitante)).
@@ -237,7 +237,7 @@ Route sizes are uneven on purpose: `groups.js` (~1.2k lines) and `tournaments.js
 - Saving the result closes the live entry: `POST /matches` and `PATCH /tournaments/:id/bracket/:matchId` accept `liveId`. They take `started_at` and the duration without pauses from the entry and remove it.
 - `matches.started_at` and `started_at` on each bracket node number the matches in the order they were played. Older rows have none: the client falls back to `created_at`.
 - `GET /me/live`: live entries of the tournaments the user manages, plus the next fixture match with the players' names. `/me/summary` returns `live` (count) so the client only asks when there is something.
-- The legacy `PATCH /tournaments/:id/live` (whole array) stays until the frontend moves to the new endpoints (stage 3).
+- The old `PATCH /tournaments/:id/live` (whole array from the organizer's browser) is gone: a stale tab could overwrite the scores.
 
 ### Me y Padeleros
 

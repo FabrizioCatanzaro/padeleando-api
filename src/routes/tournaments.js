@@ -789,17 +789,6 @@ router.delete('/:id/matches', requireAuth, requireTournamentManage, async (req, 
   } catch (err) { next(err); }
 });
 
-// PATCH /api/tournaments/:id/live
-router.patch('/:id/live', requireAuth, requireTournamentManage, async (req, res, next) => {
-  try {
-    const { live_match } = req.body;
-    const sql = getDb();
-    const val = live_match != null ? JSON.stringify(live_match) : null;
-    await sql`UPDATE tournaments SET live_match = ${val}::jsonb WHERE id = ${req.params.id}`;
-    res.json({ ok: true });
-  } catch (err) { next(err); }
-});
-
 const liveReply = (res, r, status = 200) => (r.error
   ? res.status(r.status).json({ error: r.error })
   : res.status(status).json({ live_match: r.list, entry: r.entry }));
