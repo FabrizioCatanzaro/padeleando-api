@@ -27,6 +27,8 @@ import {
 } from '../lib/copa.js';
 import { PLAYER_PLANS, ORGANIZER_PLANS } from '../lib/planCatalog.js';
 import { onlinePriceError } from '../lib/commission.js';
+import { normalizeLive, parseLiveStart, liveConflict, applyLiveOps, finishData } from '../lib/live.js';
+import { mutateLive } from '../lib/liveStore.js';
 import { settlementBlockError } from '../lib/settlements.js';
 
 const router = Router();
@@ -109,6 +111,7 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
       WHERE t.id = ${id}
     `;
     if (!tournament) return res.status(404).json({ error: 'Torneo no encontrado' });
+    if (tournament.live_match != null) tournament.live_match = normalizeLive(tournament.live_match);
 
     const pairs = await sql`SELECT * FROM pairs WHERE tournament_id = ${id} ORDER BY id`;
 
@@ -796,6 +799,49 @@ router.patch('/:id/live', requireAuth, requireTournamentManage, async (req, res,
     res.json({ ok: true });
   } catch (err) { next(err); }
 });
+
+const liveReply = (res, r, status = 200) => (r.error
+  ? res.status(r.status).json({ error: r.error })
+  : res.status(status).json({ live_match: r.list, entry: r.entry }));
+
+// POST /api/tournaments/:id/live: empieza un partido; con start false queda en cancha.
+router.post('/:id/live', requireAuth, requireTournamentManage, async (req, res, next) => {
+  try {
+    const r = await mutateLive(getDb(), req.params.id, (list, now) => {
+      const parsed = parseLiveStart(req.body, req.accessCtx, now);
+      if (parsed.error) return parsed;
+      const conflict = liveConflict(list, parsed.entry);
+      if (conflict) return { status: 409, error: conflict };
+      return { list: [...list, parsed.entry], entry: parsed.entry };
+    });
+    liveReply(res, r, 201);
+  } catch (err) { next(err); }
+});
+
+// PATCH /api/tournaments/:id/live/:entryId: { ops } con games, sets, reloj y cancha.
+router.patch('/:id/live/:entryId', requireAuth, requireTournamentManage, async (req, res, next) => {
+  try {
+    const r = await mutateLive(getDb(), req.params.id, (list, now) => {
+      const i = list.findIndex((e) => e.id === req.params.entryId);
+      if (i === -1) return { status: 404, error: 'El partido ya no está en juego' };
+      const applied = applyLiveOps(list[i], req.body?.ops ?? req.body?.op, now);
+      if (applied.error) return applied;
+      return { list: list.map((e, j) => (j === i ? applied.entry : e)), entry: applied.entry };
+    });
+    liveReply(res, r);
+  } catch (err) { next(err); }
+});
+
+// DELETE /api/tournaments/:id/live/:entryId: cancela sin guardar resultado.
+router.delete('/:id/live/:entryId', requireAuth, requireTournamentManage, async (req, res, next) => {
+  try {
+    const r = await mutateLive(getDb(), req.params.id, (list) => ({
+      list: list.filter((e) => e.id !== req.params.entryId),
+    }));
+    liveReply(res, r);
+  } catch (err) { next(err); }
+});
+
 
 // ─── LIGA POR FECHAS ──────────────────────────────────────────────────────────
 // Una liga en varios días (liga_mode = 'temporada') se arma de a una fecha,
@@ -1539,7 +1585,7 @@ router.delete('/:id/bracket', requireAuth, requireTournamentManage, async (req, 
 // organizadores cargando a la vez, el segundo pisaba el resultado del primero.
 router.patch('/:id/bracket/:matchId', requireAuth, requireTournamentManage, async (req, res, next) => {
   try {
-    const { score1, score2, duration_seconds, court, sets_format, sets } = req.body;
+    const { score1, score2, duration_seconds, court, sets_format, sets, liveId } = req.body;
     if (score1 == null || score2 == null) return res.status(400).json({ error: 'score1 y score2 requeridos' });
     if (!Number.isInteger(score1) || !Number.isInteger(score2)) return res.status(400).json({ error: 'Los scores deben ser números enteros' });
     if (score1 < 0 || score2 < 0) return res.status(400).json({ error: 'Los scores no pueden ser negativos' });
@@ -1566,14 +1612,21 @@ router.patch('/:id/bracket/:matchId', requireAuth, requireTournamentManage, asyn
 
       // Si en la ronda siguiente espera una pareja retirada, ese cruce se
       // resuelve solo por W.O.
-      const updated = applyBracketWalkovers(applyBracketResult(tournament[col], matchId, score1, score2, duration_seconds ?? null, court ?? null, {
+      const live = normalizeLive(tournament.live_match);
+      const enVivo = liveId ? live.find((e) => e.id === liveId) : null;
+      const fin = finishData(enVivo, Date.now());
+      const updated = applyBracketWalkovers(applyBracketResult(tournament[col], matchId, score1, score2, duration_seconds ?? fin.duration_seconds, court ?? null, {
         sets_format: sets_format ?? null,
         sets: Array.isArray(sets) ? sets : [],
+        started_at: fin.started_at,
       }));
+      const restante = enVivo ? live.filter((e) => e.id !== liveId) : null;
 
       const { rows: [saved] } = await client.query(
-        `UPDATE tournaments SET ${col} = $1::jsonb WHERE id = $2 RETURNING *`,
-        [JSON.stringify(updated), req.params.id]
+        `UPDATE tournaments SET ${col} = $1::jsonb,
+           live_match = CASE WHEN $3::boolean THEN $4::jsonb ELSE live_match END
+         WHERE id = $2 RETURNING *`,
+        [JSON.stringify(updated), req.params.id, !!enVivo, restante?.length ? JSON.stringify(restante) : null]
       );
       return { saved, bracket: updated };
     });

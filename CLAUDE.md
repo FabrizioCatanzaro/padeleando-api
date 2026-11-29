@@ -10,6 +10,7 @@ The **React frontend lives in a separate repo** (`c:\Users\Fabry\Programacion\pa
 
 ## Current Status (updated 2026-11-28)
 
+- **In progress: Vista del torneo** — branch `feat/torneo-vista` (both repos), stage 1 of 7 done: the live match lives on the server (see [En vivo](#en-vivo)). Plan: Project doc `claude/torneo-vista-plan.md`. Mockups: https://claude.ai/artifact/PV5BG3fPkNN1TXBDZyN9We. Schema tested on the Neon branch `torneo-vista-dev`.
 - **In progress: Perfil de club** — branch `feat/club-perfil` (both repos), pending the real test. Services, email, floor color, gallery, follows, the Resumen data in `GET /clubs/:id/events` and bookings after midnight (see [Perfil de club](#perfil-de-club)). Schema tested on the Neon branch `club-perfil-dev`.
 - **In progress: Cards de torneo** — branch `feat/cards-torneo` (both repos). Photo, level and organizer on every tournament card, plus `GET /api/home/calendar` (see [Portada del visitante](#portada-del-visitante)).
 - **In progress: Home público** — branch `feat/home-publico` (both repos). `GET /api/home` adds champions and open friendlies for the new visitor landing (see [Portada del visitante](#portada-del-visitante)).
@@ -225,6 +226,18 @@ Route sizes are uneven on purpose: `groups.js` (~1.2k lines) and `tournaments.js
 - Refunds are always total (Fabrizio, 2026-11-27): MP splits any refund proportionally between seller and marketplace, so keeping the fee is impossible. They run after the commit on reject, on a player's cancel before closing and on `POST /registrations/tournament/:id/refund-all` (closes signup, cancels every active registration). A failed refund (no balance in the owner's account) stays as `refund_failed` and notifies the managers (`registration_refund_failed`).
 - A registration paid online can't be toggled by hand (`PATCH /:id/paid` answers 409).
 - Requirement outside the code: `API_PUBLIC_URL` must be the public API URL for both webhooks.
+
+### En vivo
+
+- `tournaments.live_match` is still a JSONB array, so the home, admin and club queries didn't change. Every entry has `id`, `source` (`match` or `bracket`), `bracketMatchId`, `cup`, `phase`, `scheduledId`, team ids and labels, `court`, `courtId`, `setsFormat`, `sets`, `startedAt`, `pausedAt`, `pausedMs`, `version` and `updatedAt`. Pure rules in `lib/live.js`, with tests.
+- `normalizeEntry` takes an entry from the old client (no id) to the current shape with an id derived from its content. `GET /tournaments/:id` and `/readonly/:id` always return normalized entries.
+- `POST /tournaments/:id/live` starts a match (`start: false` leaves it on court without a clock). 409 if the same fixture match, bracket match or a player is already live.
+- `PATCH /tournaments/:id/live/:entryId` takes `{ ops }`: `game` (±1 on the current set), `set`, `next_set`, `format`, `start`, `pause`, `resume`, `court`. `DELETE` cancels without a result. Both answer `{ live_match, entry }`.
+- Writes go through `lib/liveStore.js#mutateLive`: read, apply, `UPDATE … WHERE live_match IS NOT DISTINCT FROM <read>`, retry up to 4 times. HTTP driver, no pool; two organizers never overwrite each other.
+- Saving the result closes the live entry: `POST /matches` and `PATCH /tournaments/:id/bracket/:matchId` accept `liveId`. They take `started_at` and the duration without pauses from the entry and remove it.
+- `matches.started_at` and `started_at` on each bracket node number the matches in the order they were played. Older rows have none: the client falls back to `created_at`.
+- `GET /me/live`: live entries of the tournaments the user manages, plus the next fixture match with the players' names. `/me/summary` returns `live` (count) so the client only asks when there is something.
+- The legacy `PATCH /tournaments/:id/live` (whole array) stays until the frontend moves to the new endpoints (stage 3).
 
 ### Me y Padeleros
 

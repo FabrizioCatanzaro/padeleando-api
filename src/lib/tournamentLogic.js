@@ -578,6 +578,7 @@ export function applyBracketResult(bracket, matchId, score1, score2, duration_se
   match.sets_format      = setsData.sets_format ?? null;
   match.sets             = setsData.sets ?? [];
   match.walkover         = setsData.walkover === true;
+  match.started_at       = setsData.started_at ?? match.started_at ?? null;
   match.winner_id        = winnerId;
   match.winner_name      = match[`${winner}_name`];
 

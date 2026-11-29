@@ -7,6 +7,7 @@ import { parseAgendaRange, buildAgenda } from '../lib/agenda.js';
 import { arNow } from '../lib/friendlies.js';
 import { FREE_MAX_GROUPS, FREE_TOURNAMENTS_PER_MONTH, FREE_COPAS_PER_MONTH } from '../lib/plan.js';
 import { ORGANIZER_PLANS } from '../lib/planCatalog.js';
+import { normalizeLive } from '../lib/live.js';
 
 const router = Router();
 
@@ -106,7 +107,14 @@ router.get('/summary', requireAuth, async (req, res, next) => {
                OR EXISTS (SELECT 1 FROM group_collaborators gc WHERE gc.group_id = g.id AND gc.user_id = ${me})
                OR EXISTS (SELECT 1 FROM tournament_players tp JOIN players p ON p.id = tp.player_id
                           WHERE tp.tournament_id = t.id AND p.user_id = ${me}))
-          ) AS tournaments_active
+          ) AS tournaments_active,
+          (SELECT COALESCE(SUM(jsonb_array_length(t.live_match)), 0)::int
+           FROM tournaments t
+           JOIN groups g ON g.id = t.group_id
+           WHERE t.status <> 'finished' AND jsonb_typeof(t.live_match) = 'array'
+             AND (g.user_id = ${me}
+               OR EXISTS (SELECT 1 FROM group_collaborators gc WHERE gc.group_id = g.id AND gc.user_id = ${me}))
+          ) AS live
       `,
     ]);
 
@@ -119,7 +127,45 @@ router.get('/summary', requireAuth, async (req, res, next) => {
       stats: { partidos, victorias, win_pct: partidos > 0 ? Math.round((victorias / partidos) * 100) : null, titulos },
       pending: { friendlies: counts.friendlies, registrations: counts.registrations },
       tournaments_active: counts.tournaments_active,
+      live: counts.live,
     });
+  } catch (err) { next(err); }
+});
+
+// Partidos en vivo de los torneos que gestiona el usuario, con el próximo del fixture: alimenta la barra en vivo.
+router.get('/live', requireAuth, async (req, res, next) => {
+  try {
+    const sql = getDb();
+    const me = req.user.id;
+    const rows = await sql`
+      SELECT t.id, t.name, t.format, t.mode, t.group_id, g.name AS group_name, t.live_match,
+             n.id AS next_id, n.court AS next_court, n.scheduled_at AS next_time, n.names AS next_names
+      FROM tournaments t
+      JOIN groups g ON g.id = t.group_id
+      LEFT JOIN LATERAL (
+        SELECT sm.id, sm.court, sm.scheduled_at,
+               json_build_array(COALESCE(u1.name, p1.name), COALESCE(u2.name, p2.name),
+                                COALESCE(u3.name, p3.name), COALESCE(u4.name, p4.name)) AS names
+        FROM scheduled_matches sm
+        JOIN players p1 ON p1.id = sm.team1_p1 LEFT JOIN users u1 ON u1.id = p1.user_id
+        JOIN players p2 ON p2.id = sm.team1_p2 LEFT JOIN users u2 ON u2.id = p2.user_id
+        JOIN players p3 ON p3.id = sm.team2_p1 LEFT JOIN users u3 ON u3.id = p3.user_id
+        JOIN players p4 ON p4.id = sm.team2_p2 LEFT JOIN users u4 ON u4.id = p4.user_id
+        WHERE sm.tournament_id = t.id
+        ORDER BY sm.position, sm.scheduled_at NULLS LAST, sm.created_at
+        LIMIT 1
+      ) n ON true
+      WHERE t.status <> 'finished'
+        AND jsonb_typeof(t.live_match) = 'array' AND jsonb_array_length(t.live_match) > 0
+        AND (g.user_id = ${me}
+          OR EXISTS (SELECT 1 FROM group_collaborators gc WHERE gc.group_id = g.id AND gc.user_id = ${me}))
+      ORDER BY t.name
+    `;
+    res.json(rows.map(({ live_match, next_id, next_court, next_time, next_names, ...t }) => ({
+      ...t,
+      live_match: normalizeLive(live_match),
+      next: next_id ? { id: next_id, court: next_court, time: next_time, names: next_names } : null,
+    })));
   } catch (err) { next(err); }
 });
 

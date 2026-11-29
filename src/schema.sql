@@ -1045,3 +1045,7 @@ ALTER TABLE IF EXISTS notifications ADD CONSTRAINT notifications_type_check
                   'friendly_added','friendly_joined','friendly_left','friendly_removed','friendly_full',
                   'friendly_updated','friendly_proposal','friendly_confirmed','friendly_cancelled','friendly_reminder',
                   'registration_refund_failed','commission_due','club_tournament_signup'));
+
+
+-- Vista del torneo: hora real de inicio, para numerar los partidos en el orden en que se jugaron.
+ALTER TABLE matches ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ;

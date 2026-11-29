@@ -3,6 +3,7 @@ import { getDb }  from '../db.js';
 import { resolveSignup } from '../lib/signup.js';
 import { hasStarted, publicSignup, countUsedPlayers } from '../lib/registrations.js';
 import { PLAYER_PLANS, ORGANIZER_PLANS } from '../lib/planCatalog.js';
+import { normalizeLive } from '../lib/live.js';
  
 const router = Router();
 
@@ -132,7 +133,7 @@ router.get('/:tournamentId', async (req, res, next) => {
       mode:           tournament.mode,
       format:         tournament.format,
       status:         tournament.status,
-      live_match:     tournament.live_match ?? null,
+      live_match:     tournament.live_match == null ? null : normalizeLive(tournament.live_match),
       group_id:       tournament.group_id,
       group_name:     tournament.group_name ?? null,
       // Presentación de la categoría: antes venía de una segunda llamada a

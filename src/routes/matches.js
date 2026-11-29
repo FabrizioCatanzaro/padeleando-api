@@ -6,6 +6,8 @@ import { requireTournamentManage, requireMatchManage } from '../middleware/acces
 import { withdrawnTeamError } from '../lib/fixture.js';
 import { usaFechas, esCopa, esCopaZonas } from '../lib/copa.js';
 import { AMERICANO_MIN_PAIRS } from '../lib/americano.js';
+import { normalizeLive, finishData } from '../lib/live.js';
+import { mutateLive } from '../lib/liveStore.js';
 
 // Con los playoffs armados, la fase de grupos de la copa queda fija.
 const gruposCerrados = (ctx) => esCopaZonas(ctx) && ctx.has_bracket;
@@ -31,7 +33,8 @@ function validateScore(score1, score2) {
 // POST /api/matches
 router.post('/', requireAuth, requireTournamentManage, async (req, res, next) => {
   try {
-    const { tournamentId, team1, team2, score1, score2, playedAt, duration_seconds, sets, sets_format, court, court_id, scheduledId } = req.body;
+    const { tournamentId, team1, team2, score1, score2, playedAt, duration_seconds, sets, sets_format, court, court_id, liveId } = req.body;
+    let { scheduledId } = req.body;
 
     if (!tournamentId || !team1?.[0] || !team1?.[1] || !team2?.[0] || !team2?.[1]) {
       return res.status(400).json({ error: 'Datos incompletos' });
@@ -48,8 +51,14 @@ router.post('/', requireAuth, requireTournamentManage, async (req, res, next) =>
 
     const sql = getDb();
 
-    const retirada = await withdrawnTeamError(sql, tournamentId, team1, team2);
+    const [retirada, liveRows] = await Promise.all([
+      withdrawnTeamError(sql, tournamentId, team1, team2),
+      liveId ? sql`SELECT live_match FROM tournaments WHERE id = ${tournamentId}` : [],
+    ]);
     if (retirada) return res.status(400).json({ error: retirada });
+    const enVivo = liveId ? normalizeLive(liveRows[0]?.live_match).find((e) => e.id === liveId) ?? null : null;
+    const fin = finishData(enVivo, Date.now());
+    scheduledId = scheduledId ?? enVivo?.scheduledId ?? null;
 
     // Un americano en borrador (debajo del mínimo de parejas) todavía no se puede jugar.
     // El format ya viene resuelto por requireTournamentManage: no hace falta
@@ -76,25 +85,24 @@ router.post('/', requireAuth, requireTournamentManage, async (req, res, next) =>
     const [match] = await sql`
       INSERT INTO matches
         (id, tournament_id, team1_p1, team1_p2, team2_p1, team2_p2,
-         score1, score2, played_at, duration_seconds, sets_format, sets, court, round, court_id)
+         score1, score2, played_at, duration_seconds, sets_format, sets, court, round, court_id, started_at)
       VALUES
         (${uid()}, ${tournamentId},
          ${team1[0]}, ${team1[1]}, ${team2[0]}, ${team2[1]},
-         ${score1}, ${score2}, ${playedAt ?? today}, ${duration_seconds},
+         ${score1}, ${score2}, ${playedAt ?? today}, ${duration_seconds ?? fin.duration_seconds},
          ${sets_format ?? null}, ${setsJson}, ${court ?? null}, ${programado?.round ?? null},
          (SELECT cc.id FROM club_courts cc JOIN tournaments t ON t.club_id = cc.club_id
-          WHERE cc.id = ${canchaId ?? null} AND t.id = ${tournamentId}))
+          WHERE cc.id = ${canchaId ?? null} AND t.id = ${tournamentId}),
+         ${fin.started_at})
       RETURNING *
     `;
 
-    // Venía del fixture: ya se jugó, así que deja de estar programado.
-    if (scheduledId) {
-      await sql`
-        DELETE FROM scheduled_matches
-        WHERE id = ${scheduledId} AND tournament_id = ${tournamentId}
-      `;
-    }
-    res.status(201).json(match);
+    // Ya se jugó: deja el fixture y deja de estar en juego.
+    const [, live] = await Promise.all([
+      scheduledId ? sql`DELETE FROM scheduled_matches WHERE id = ${scheduledId} AND tournament_id = ${tournamentId}` : null,
+      enVivo ? mutateLive(sql, tournamentId, (list) => ({ list: list.filter((e) => e.id !== liveId) })) : null,
+    ]);
+    res.status(201).json(live?.list ? { ...match, live_match: live.list } : match);
   } catch (err) { next(err); }
 });
  
