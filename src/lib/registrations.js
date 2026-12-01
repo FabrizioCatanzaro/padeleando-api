@@ -134,3 +134,20 @@ export async function countUsedPlayers(sql, tournamentId) {
                         AND tp.player_id IN (p.p1_id, p.p2_id)))`, [tournamentId]);
   return n;
 }
+
+// Lo que la página del torneo necesita del que mira para no saltar cuando llega /registrations/mine.
+export async function viewerSeed(sql, tournamentId, userId) {
+  const [row] = await sql.query(`
+    SELECT
+      (SELECT json_build_object('status', r.status, 'kind', r.kind, 'p2_name', r.p2_name, 'p2_user_name', u2.name)
+       FROM tournament_registrations r LEFT JOIN users u2 ON u2.id = r.p2_user_id
+       WHERE r.tournament_id = $1 AND (r.p1_user_id = $2 OR r.p2_user_id = $2)
+       ORDER BY r.created_at DESC LIMIT 1) AS registration,
+      EXISTS (SELECT 1 FROM players p JOIN tournament_players tp ON tp.player_id = p.id AND tp.tournament_id = $1
+              WHERE p.user_id = $2) AS in_tournament,
+      EXISTS (SELECT 1 FROM tournaments t JOIN groups g ON g.id = t.group_id
+              WHERE t.id = $1 AND (g.user_id = $2 OR EXISTS (
+                SELECT 1 FROM group_collaborators gc WHERE gc.group_id = g.id AND gc.user_id = $2))) AS can_manage`,
+    [tournamentId, userId]);
+  return row;
+}

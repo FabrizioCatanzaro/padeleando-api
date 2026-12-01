@@ -6,7 +6,6 @@ import { optionalAuth, requireAuth } from '../middleware/auth.js';
 import { requireGroupManage, requireTournamentManage } from '../middleware/access.js';
 import { uploadTournamentPhoto } from '../middleware/upload.js';
 import { uploadBuffer, deleteByPublicId } from '../lib/cloudinary.js';
-import { canManageGroup } from '../lib/access.js';
 import { parseSignupFields, resolveSignup } from '../lib/signup.js';
 import { tournamentQuotaError } from '../lib/plan.js';
 import {
@@ -15,7 +14,7 @@ import {
   isPreviaComplete, isBracketMatchReady, planScheduleRows, applyBracketWalkovers,
   generatePlayoffBracket, isWithdrawn,
 } from '../lib/tournamentLogic.js';
-import { hasStarted, publicSignup, countUsedPlayers } from '../lib/registrations.js';
+import { hasStarted, publicSignup, countUsedPlayers, viewerSeed } from '../lib/registrations.js';
 import { AMERICANO_MAX_PAIRS, americanoPairsError, generateAmericanoBracket } from '../lib/americano.js';
 import {
   parseLigaSettings, LIGA_KEYS, generateFecha, validateFecha, crossesFromRows, fechaDatesError,
@@ -27,6 +26,8 @@ import {
 } from '../lib/copa.js';
 import { PLAYER_PLANS, ORGANIZER_PLANS } from '../lib/planCatalog.js';
 import { onlinePriceError } from '../lib/commission.js';
+import { normalizeLive, parseLiveStart, liveConflict, applyLiveOps, finishData } from '../lib/live.js';
+import { mutateLive } from '../lib/liveStore.js';
 import { settlementBlockError } from '../lib/settlements.js';
 
 const router = Router();
@@ -68,8 +69,13 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
   try {
     const sql = getDb();
     const { id } = req.params;
+    const viewerId = req.user?.id ?? null;
 
-    const [tournament] = await sql`
+    // Todo sale en una sola ronda: cada consulta es un viaje a São Paulo.
+    const [
+      [tournament], pairs, matches, scheduled, fechas, activePlayers,
+      collab, datosTodos, prizesTodos, guestTodos, usedTodos, viewer,
+    ] = await Promise.all([sql`
       SELECT t.*,
              g.user_id       AS group_owner_id,
              g.name          AS group_name,
@@ -87,6 +93,7 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
              g.signup_capacity_unit AS group_signup_capacity_unit,
              g.signup_closes_at     AS group_signup_closes_at,
              g.rules                AS group_rules,
+             (SELECT ph.url FROM tournament_photos ph WHERE ph.tournament_id = t.id AND ph.is_cover ORDER BY ph.created_at DESC LIMIT 1) AS cover_url,
              json_build_object('whatsapp', CASE WHEN ow.whatsapp_public THEN ow.whatsapp END, 'instagram', ow.instagram) AS owner_profile,
              (ow.mp_connected_at IS NOT NULL) AS owner_mp_connected,
              c.name          AS club_name,
@@ -107,33 +114,23 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
       LEFT JOIN clubs c ON c.id = t.club_id
       LEFT JOIN club_requests cr ON cr.id = t.pending_club_request_id
       WHERE t.id = ${id}
-    `;
-    if (!tournament) return res.status(404).json({ error: 'Torneo no encontrado' });
-
-    const pairs = await sql`SELECT * FROM pairs WHERE tournament_id = ${id} ORDER BY id`;
-
-    const matches = await sql`
+    `,
+    sql`SELECT * FROM pairs WHERE tournament_id = ${id} ORDER BY id`,
+    sql`
       SELECT * FROM matches WHERE tournament_id = ${id} ORDER BY created_at DESC
-    `;
-
+    `,
     // El fixture: partidos con equipos, cancha y hora, todavía sin resultado.
-    // Van en su propia lista para que nada de lo que ya cuenta partidos jugados
-    // los tome por jugados.
-    const scheduled = await sql`
+    sql`
       SELECT *, scheduled_date::text AS scheduled_date
       FROM scheduled_matches WHERE tournament_id = ${id}
       ORDER BY scheduled_at NULLS LAST, round NULLS LAST, position, created_at
-    `;
-
-    // Las fechas de una liga en varios días: número y días de juego.
-    const fechas = await sql`
+    `,
+    sql`
       SELECT id, tournament_id, number, start_date::text AS start_date, end_date::text AS end_date, created_at
       FROM tournament_fechas WHERE tournament_id = ${id} ORDER BY number
-    `;
-
-    // Incluir info de vinculación: usuario registrado + invitación pendiente si aplica
-    // Solo jugadores explícitamente agregados a esta jornada (tournament_players)
-    const activePlayers = await sql`
+    `,
+    // Solo jugadores explícitamente agregados a esta jornada (tournament_players), con su invitación pendiente.
+    sql`
       SELECT
         p.*,
         u.username   AS linked_username,
@@ -149,8 +146,24 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
       LEFT JOIN users u ON u.id = p.user_id
       LEFT JOIN subscriptions s ON s.user_id = u.id AND s.status = 'active' AND s.plan = ANY(${PLAYER_PLANS})
       LEFT JOIN player_invitations pi
-        ON pi.player_id = p.id AND pi.group_id = ${tournament.group_id} AND pi.status = 'pending'
-    `;
+        ON pi.player_id = p.id AND pi.group_id = (SELECT t2.group_id FROM tournaments t2 WHERE t2.id = ${id}) AND pi.status = 'pending'
+    `,
+    viewerId ? sql`
+      SELECT 1 FROM group_collaborators gc JOIN tournaments t ON t.group_id = gc.group_id
+      WHERE t.id = ${id} AND gc.user_id = ${viewerId}` : [],
+    sql`
+      SELECT player_id, availability, whatsapp, whatsapp_visible FROM tournament_players
+      WHERE tournament_id = ${id} AND (availability IS NOT NULL OR whatsapp IS NOT NULL)`,
+    sql.query(`SELECT ${PRIZE_COLS} FROM tournament_prizes WHERE tournament_id = $1 ORDER BY position, created_at`, [id]),
+    viewerId ? sql`
+      SELECT p2_player_id FROM tournament_registrations
+      WHERE tournament_id = ${id} AND p1_user_id = ${viewerId} AND p2_user_id IS NULL
+        AND status = 'approved' AND p2_player_id IS NOT NULL` : [],
+    countUsedPlayers(sql, id),
+    viewerId ? viewerSeed(sql, id, viewerId) : null,
+    ]);
+    if (!tournament) return res.status(404).json({ error: 'Torneo no encontrado' });
+    if (tournament.live_match != null) tournament.live_match = normalizeLive(tournament.live_match);
 
     // Jugadores removidos de la jornada pero aún referenciados por matches/pairs.
     // Se incluyen para que tabla, estadísticas y partidos muestren sus datos,
@@ -181,11 +194,8 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
     ];
 
     // Permisos del solicitante (dueño de la categoría o co-organizador)
-    const viewerId = req.user?.id ?? null;
     const is_owner = !!viewerId && tournament.group_owner_id === viewerId;
-    const can_manage = is_owner
-      ? true
-      : (viewerId ? (await canManageGroup(sql, viewerId, tournament.group_id)) === true : false);
+    const can_manage = is_owner || collab.length > 0;
 
     // La inscripción, ya resuelta entre jornada, categoría y perfil: es la misma
     // cuenta que hacía la vista de sólo lectura, y ahora la página es una sola.
@@ -203,17 +213,9 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
 
     // Datos por jugador y premios: los agregan la copa y la liga por fechas.
     const conDatos = usaFechas(tournament) || esCopa(tournament);
-    const [datosRows, prizes, guestRows] = await Promise.all([
-      conDatos ? sql`
-        SELECT player_id, availability, whatsapp, whatsapp_visible FROM tournament_players
-        WHERE tournament_id = ${id} AND (availability IS NOT NULL OR whatsapp IS NOT NULL)` : [],
-      esCopa(tournament) ? sql.query(
-        `SELECT ${PRIZE_COLS} FROM tournament_prizes WHERE tournament_id = $1 ORDER BY position, created_at`, [id]) : [],
-      conDatos && viewerId && !can_manage ? sql`
-        SELECT p2_player_id FROM tournament_registrations
-        WHERE tournament_id = ${id} AND p1_user_id = ${viewerId} AND p2_user_id IS NULL
-          AND status = 'approved' AND p2_player_id IS NOT NULL` : [],
-    ]);
+    const datosRows = conDatos ? datosTodos : [];
+    const prizes = esCopa(tournament) ? prizesTodos : [];
+    const guestRows = conDatos && !can_manage ? guestTodos : [];
     const ownPlayerIds = viewerId
       ? [...players.filter((p) => p.user_id === viewerId).map((p) => p.id), ...guestRows.map((r) => r.p2_player_id)]
       : [];
@@ -226,7 +228,7 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
     if (!can_manage) {
       // En la liga por fechas, armar una fecha publica el fixture.
       const rosterHidden = !hasStarted(tournament, matches.length) && fechas.length === 0;
-      const used = signup.capacity != null ? await countUsedPlayers(sql, id) : 0;
+      const used = signup.capacity != null ? usedTodos : 0;
       const {
         signup_capacity, signup_capacity_unit, group_signup_capacity, group_signup_capacity_unit, ...visible
       } = tournament;
@@ -243,6 +245,7 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
         roster_hidden: rosterHidden,
         is_owner, can_manage,
         ...extraCopa,
+        ...(viewer ? { viewer } : {}),
       });
     }
 
@@ -257,6 +260,7 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
       signup,
       players: conSusDatos(players), pairs: pairs.map((p) => ({ ...p, availability: disponibles[p.id] ?? [] })), matches, scheduled_matches: scheduled, fechas, is_owner, can_manage,
       ...extraCopa,
+      ...(viewer ? { viewer } : {}),
     });
   } catch (err) { next(err); }
 });
@@ -786,16 +790,48 @@ router.delete('/:id/matches', requireAuth, requireTournamentManage, async (req, 
   } catch (err) { next(err); }
 });
 
-// PATCH /api/tournaments/:id/live
-router.patch('/:id/live', requireAuth, requireTournamentManage, async (req, res, next) => {
+const liveReply = (res, r, status = 200) => (r.error
+  ? res.status(r.status).json({ error: r.error })
+  : res.status(status).json({ live_match: r.list, entry: r.entry }));
+
+// POST /api/tournaments/:id/live: empieza un partido; con start false queda en cancha.
+router.post('/:id/live', requireAuth, requireTournamentManage, async (req, res, next) => {
   try {
-    const { live_match } = req.body;
-    const sql = getDb();
-    const val = live_match != null ? JSON.stringify(live_match) : null;
-    await sql`UPDATE tournaments SET live_match = ${val}::jsonb WHERE id = ${req.params.id}`;
-    res.json({ ok: true });
+    const r = await mutateLive(getDb(), req.params.id, (list, now) => {
+      const parsed = parseLiveStart(req.body, req.accessCtx, now);
+      if (parsed.error) return parsed;
+      const conflict = liveConflict(list, parsed.entry);
+      if (conflict) return { status: 409, error: conflict };
+      return { list: [...list, parsed.entry], entry: parsed.entry };
+    });
+    liveReply(res, r, 201);
   } catch (err) { next(err); }
 });
+
+// PATCH /api/tournaments/:id/live/:entryId: { ops } con games, sets, reloj y cancha.
+router.patch('/:id/live/:entryId', requireAuth, requireTournamentManage, async (req, res, next) => {
+  try {
+    const r = await mutateLive(getDb(), req.params.id, (list, now) => {
+      const i = list.findIndex((e) => e.id === req.params.entryId);
+      if (i === -1) return { status: 404, error: 'El partido ya no está en juego' };
+      const applied = applyLiveOps(list[i], req.body?.ops ?? req.body?.op, now);
+      if (applied.error) return applied;
+      return { list: list.map((e, j) => (j === i ? applied.entry : e)), entry: applied.entry };
+    });
+    liveReply(res, r);
+  } catch (err) { next(err); }
+});
+
+// DELETE /api/tournaments/:id/live/:entryId: cancela sin guardar resultado.
+router.delete('/:id/live/:entryId', requireAuth, requireTournamentManage, async (req, res, next) => {
+  try {
+    const r = await mutateLive(getDb(), req.params.id, (list) => ({
+      list: list.filter((e) => e.id !== req.params.entryId),
+    }));
+    liveReply(res, r);
+  } catch (err) { next(err); }
+});
+
 
 // ─── LIGA POR FECHAS ──────────────────────────────────────────────────────────
 // Una liga en varios días (liga_mode = 'temporada') se arma de a una fecha,
@@ -1539,7 +1575,7 @@ router.delete('/:id/bracket', requireAuth, requireTournamentManage, async (req, 
 // organizadores cargando a la vez, el segundo pisaba el resultado del primero.
 router.patch('/:id/bracket/:matchId', requireAuth, requireTournamentManage, async (req, res, next) => {
   try {
-    const { score1, score2, duration_seconds, court, sets_format, sets } = req.body;
+    const { score1, score2, duration_seconds, court, sets_format, sets, liveId } = req.body;
     if (score1 == null || score2 == null) return res.status(400).json({ error: 'score1 y score2 requeridos' });
     if (!Number.isInteger(score1) || !Number.isInteger(score2)) return res.status(400).json({ error: 'Los scores deben ser números enteros' });
     if (score1 < 0 || score2 < 0) return res.status(400).json({ error: 'Los scores no pueden ser negativos' });
@@ -1566,14 +1602,21 @@ router.patch('/:id/bracket/:matchId', requireAuth, requireTournamentManage, asyn
 
       // Si en la ronda siguiente espera una pareja retirada, ese cruce se
       // resuelve solo por W.O.
-      const updated = applyBracketWalkovers(applyBracketResult(tournament[col], matchId, score1, score2, duration_seconds ?? null, court ?? null, {
+      const live = normalizeLive(tournament.live_match);
+      const enVivo = liveId ? live.find((e) => e.id === liveId) : null;
+      const fin = finishData(enVivo, Date.now());
+      const updated = applyBracketWalkovers(applyBracketResult(tournament[col], matchId, score1, score2, duration_seconds ?? fin.duration_seconds, court ?? null, {
         sets_format: sets_format ?? null,
         sets: Array.isArray(sets) ? sets : [],
+        started_at: fin.started_at,
       }));
+      const restante = enVivo ? live.filter((e) => e.id !== liveId) : null;
 
       const { rows: [saved] } = await client.query(
-        `UPDATE tournaments SET ${col} = $1::jsonb WHERE id = $2 RETURNING *`,
-        [JSON.stringify(updated), req.params.id]
+        `UPDATE tournaments SET ${col} = $1::jsonb,
+           live_match = CASE WHEN $3::boolean THEN $4::jsonb ELSE live_match END
+         WHERE id = $2 RETURNING *`,
+        [JSON.stringify(updated), req.params.id, !!enVivo, restante?.length ? JSON.stringify(restante) : null]
       );
       return { saved, bracket: updated };
     });

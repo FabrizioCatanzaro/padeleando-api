@@ -10,6 +10,7 @@ The **React frontend lives in a separate repo** (`c:\Users\Fabry\Programacion\pa
 
 ## Current Status (updated 2026-11-28)
 
+- **In progress: Vista del torneo** — branch `feat/torneo-vista` (both repos), the seven stages done: the live match lives on the server (see [En vivo](#en-vivo)), and the tournament and public-view GETs answer in one round with the viewer seed (see [HTTP behavior](#http-behavior)). Plan: Project doc `claude/torneo-vista-plan.md`. Mockups: https://claude.ai/artifact/PV5BG3fPkNN1TXBDZyN9We. `matches.started_at` is already in production; the Neon branch `torneo-vista-dev` was deleted.
 - **In progress: Perfil de club** — branch `feat/club-perfil` (both repos), pending the real test. Services, email, floor color, gallery, follows, the Resumen data in `GET /clubs/:id/events` and bookings after midnight (see [Perfil de club](#perfil-de-club)). Schema tested on the Neon branch `club-perfil-dev`.
 - **In progress: Cards de torneo** — branch `feat/cards-torneo` (both repos). Photo, level and organizer on every tournament card, plus `GET /api/home/calendar` (see [Portada del visitante](#portada-del-visitante)).
 - **In progress: Home público** — branch `feat/home-publico` (both repos). `GET /api/home` adds champions and open friendlies for the new visitor landing (see [Portada del visitante](#portada-del-visitante)).
@@ -226,6 +227,18 @@ Route sizes are uneven on purpose: `groups.js` (~1.2k lines) and `tournaments.js
 - A registration paid online can't be toggled by hand (`PATCH /:id/paid` answers 409).
 - Requirement outside the code: `API_PUBLIC_URL` must be the public API URL for both webhooks.
 
+### En vivo
+
+- `tournaments.live_match` is still a JSONB array, so the home, admin and club queries didn't change. Every entry has `id`, `source` (`match` or `bracket`), `bracketMatchId`, `cup`, `phase`, `scheduledId`, team ids and labels, `court`, `courtId`, `setsFormat`, `sets`, `startedAt`, `pausedAt`, `pausedMs`, `version` and `updatedAt`. Pure rules in `lib/live.js`, with tests.
+- `normalizeEntry` takes an entry from the old client (no id) to the current shape with an id derived from its content. `GET /tournaments/:id` and `/readonly/:id` always return normalized entries.
+- `POST /tournaments/:id/live` starts a match (`start: false` leaves it on court without a clock). 409 if the same fixture match, bracket match or a player is already live.
+- `PATCH /tournaments/:id/live/:entryId` takes `{ ops }`: `game` (±1 on the current set), `set`, `next_set`, `format`, `start`, `pause`, `resume`, `court`. `DELETE` cancels without a result. Both answer `{ live_match, entry }`.
+- Writes go through `lib/liveStore.js#mutateLive`: read, apply, `UPDATE … WHERE live_match IS NOT DISTINCT FROM <read>`, retry up to 4 times. HTTP driver, no pool; two organizers never overwrite each other.
+- Saving the result closes the live entry: `POST /matches` and `PATCH /tournaments/:id/bracket/:matchId` accept `liveId`. They take `started_at` and the duration without pauses from the entry and remove it.
+- `matches.started_at` and `started_at` on each bracket node number the matches in the order they were played. Older rows have none: the client falls back to `created_at`.
+- `GET /me/live`: live entries of the tournaments the user manages, with the court data for their labels, `played` (matches and bracket nodes played without W.O., to number the live ones) and `next`, the first fixture match not already live, with ids and names. `/me/summary` returns `live` (count) so the client only asks when there is something.
+- The old `PATCH /tournaments/:id/live` (whole array from the organizer's browser) is gone: a stale tab could overwrite the scores.
+
 ### Me y Padeleros
 
 - `routes/me.js` (all `requireAuth`) feeds the logged-in navigation. `GET /summary`: profile numbers (matches, win %, titles, counted like the profile, brackets and friendlies included) and the pending counters. `GET /agenda?from&to` (14 days by default, 62 at most): scheduled tournament matches, bracket matches with `programado`, friendlies and tournament days, plus the pending items. `GET /tournaments`: flat list of the tournaments where the user plays, manages or has a registration, with `flyer_url`, `cover_url`, `level`, the owner and `match_count` including bracket matches. `GET /organize`: managed categories with this month's quota, pending registrations per tournament and the plan. Each one is a single `Promise.all`.
@@ -254,6 +267,7 @@ Route sizes are uneven on purpose: `groups.js` (~1.2k lines) and `tournaments.js
 
 ### HTTP behavior
 
+- **`GET /tournaments/:id` and `GET /readonly/:id` run every query in one `Promise.all`** (the removed players that only matches reference are a second round, when there are any). They used to chain 8 to 10 awaits. With a session both add `viewer` (`registration`: status, kind and partner name; `in_tournament`; `can_manage`) from `lib/registrations.js#viewerSeed`, so the registration card is right on the first paint; `/readonly` then answers `private, no-cache` with `Vary: Cookie`.
 - **Cache policy is centralized in `index.js`**, not per route. Public read surfaces (`/api/home`, `/api/readonly`, `/api/groups/search`, `/api/groups/nearby`, `/api/clubs`) get `public, max-age=10, stale-while-revalidate=60`; session/sensitive surfaces (`/api/auth`, `/api/subscriptions`, `/api/admin`, `/api/notifications`, `/api/invitations`, `/api/emails`) get `no-store`; everything else gets `private, no-cache` so Express's ETag can still answer 304 (the spectator view polls). Non-GET is always `no-store`. Adding a route means checking which list it belongs in.
 - **Bodiless mutations send no `Content-Type`** to avoid a CORS preflight, so `express.json()` skips them and Express 5 leaves `req.body === undefined`. A global middleware normalizes it to `{}` — don't add per-route guards for this.
 - The Resend inbound webhook needs the raw body for its svix signature, so its `express.raw()` parser is mounted **before** the global `express.json()`.
