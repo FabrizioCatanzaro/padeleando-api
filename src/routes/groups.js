@@ -7,6 +7,7 @@ import { getActiveSubscription } from './subscriptions.js';
 import { ANON_ID } from '../lib/deleteUser.js';
 import {
   championCountsQuery, leagueTitleRowsQuery, matchListQuery, bracketRowsQuery, friendlyRowsQuery, tournamentSpanQuery,
+  matchPeopleQuery,
 } from '../lib/profileQueries.js';
 import { parseSignupFields } from '../lib/signup.js';
 import { publicProfileFields, ageFrom } from '../lib/profile.js';
@@ -17,7 +18,7 @@ import {
   expandBracketMatches, countLeagueTitles, calcStreaks, mergeActivity, mergeFrequentPartners,
   mergeWeekdayAndClub, countBlowouts, countSetStats, bracketStatsByUser, buildFollowRanking, dayKey,
   countBracketPlayed, expandFriendlyMatches, addFriendlyStatsByUser,
-  finalsSummary, tournamentSpan, recentMonthLimit, publicMatchList,
+  finalsSummary, tournamentSpan, recentMonthLimit, publicMatchList, peopleStats,
 } from '../lib/profileStats.js';
 import { PLAYER_PLANS, ORGANIZER_PLANS } from '../lib/planCatalog.js';
 import { organizerQueries, buildOrganizer, championsByTournament } from '../lib/organizerProfile.js';
@@ -267,6 +268,7 @@ router.get('/user/:username', optionalAuth, async (req, res, next) => {
       friendlyRows,
       followFriendlyRows,
       tournamentSpans,
+      peopleRows,
       organizerRows,
       organizerPlayers,
       organizerFinals,
@@ -630,6 +632,9 @@ router.get('/user/:username', optionalAuth, async (req, res, next) => {
 
     tournamentSpanQuery(sql, { ownerId: owner.id, isOwner }),
 
+    // Con quién y contra quién: sólo para avanzadas.
+    wantAdvanced ? matchPeopleQuery(sql, owner.id) : [],
+
     // Organizador: no depende del filtro de origen, viaja sólo con "todos".
     ...(source === 'todos' ? organizerQueries(sql, owner.id) : [[], [], [], []]),
     ]);
@@ -650,6 +655,7 @@ router.get('/user/:username', optionalAuth, async (req, res, next) => {
       followRows = followRows.map((r) => ({ ...r, partidos: 0, victorias: 0 }));
       followBracketRows = [];
       tournamentSpans = [];
+      peopleRows = [];
     }
     const friendlyMatches = expandFriendlyMatches(friendlyRows, owner.id, req.user?.id);
 
@@ -794,6 +800,8 @@ router.get('/user/:username', optionalAuth, async (req, res, next) => {
       // El % por club es de Jugador+: sin avanzadas viaja sólo la cantidad.
       club_stats:     showAdvanced ? clubs : clubs.map(({ victorias: _v, ...c }) => c),
       trayectoria:    tournamentSpan(tournamentSpans),
+      // Jugador+: % con cada compañero, rivales, formatos y rondas del cuadro.
+      people:         showAdvanced ? peopleStats([...peopleRows, ...extraMatches]) : null,
       follow_ranking: followRanking,
       recent_matches: publicRecent,
       frequent_partners: mergeFrequentPartners(frequentPartners, extraMatches),

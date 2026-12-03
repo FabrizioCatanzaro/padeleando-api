@@ -224,3 +224,29 @@ export function tournamentSpanQuery(sql, { ownerId, isOwner }) {
     HAVING COUNT(m.id) > 0 OR bool_or(t.status = 'finished' OR t.bracket IS NOT NULL)
   `;
 }
+
+// Con quién y contra quién jugó cada partido de la tabla matches (Jugador+).
+// Una persona es su usuario si tiene cuenta; si no, su ficha de la categoría.
+export function matchPeopleQuery(sql, ownerId) {
+  return sql`
+    SELECT
+      CASE WHEN side.t1 THEN m.score1 > m.score2 ELSE m.score2 > m.score1 END AS won,
+      t.format AS tournament_format,
+      COALESCE(pt.user_id, pt.id) AS partner_key, COALESCE(upt.name, pt.name) AS partner_name, upt.username AS partner_username,
+      COALESCE(o1.user_id, o1.id) AS opp1_key, COALESCE(uo1.name, o1.name) AS opp1_name, uo1.username AS opp1_username,
+      COALESCE(o2.user_id, o2.id) AS opp2_key, COALESCE(uo2.name, o2.name) AS opp2_name, uo2.username AS opp2_username
+    FROM players p
+    JOIN matches m ON m.score1 <> m.score2 AND NOT m.walkover
+      AND (m.team1_p1 = p.id OR m.team1_p2 = p.id OR m.team2_p1 = p.id OR m.team2_p2 = p.id)
+    JOIN tournaments t ON t.id = m.tournament_id
+    CROSS JOIN LATERAL (SELECT (m.team1_p1 = p.id OR m.team1_p2 = p.id) AS t1) side
+    JOIN players pt ON pt.id = CASE WHEN m.team1_p1 = p.id THEN m.team1_p2 WHEN m.team1_p2 = p.id THEN m.team1_p1
+                                    WHEN m.team2_p1 = p.id THEN m.team2_p2 ELSE m.team2_p1 END
+    LEFT JOIN users upt ON upt.id = pt.user_id
+    JOIN players o1 ON o1.id = CASE WHEN side.t1 THEN m.team2_p1 ELSE m.team1_p1 END
+    LEFT JOIN users uo1 ON uo1.id = o1.user_id
+    JOIN players o2 ON o2.id = CASE WHEN side.t1 THEN m.team2_p2 ELSE m.team1_p2 END
+    LEFT JOIN users uo2 ON uo2.id = o2.user_id
+    WHERE p.user_id = ${ownerId}
+  `;
+}

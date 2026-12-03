@@ -55,3 +55,16 @@ test('publicMatchList: ordena por fecha y oculta las categorías privadas', () =
   assert.equal(out[1].private_group, true);
   assert.equal('visible' in out[0], false);
 });
+
+test('peopleStats: compañeros desde 10, rivales desde 5, formatos y rondas', async () => {
+  const { peopleStats } = await import('../src/lib/profileStats.js');
+  const rows = [];
+  for (let i = 0; i < 12; i++) rows.push({ won: i < 8, tournament_format: 'liga', partner_key: 'u-marce', partner_name: 'Marcelo', opp1_key: 'p-fabi', opp1_name: 'Fabi', opp2_key: `x${i}`, opp2_name: 'X' });
+  for (let i = 0; i < 3; i++) rows.push({ result: 'loss', tournament_format: 'americano', bracket_round: 'final', partner_key: 'p-otro', opp1_key: 'p-fabi', opp2_key: 'z' });
+  rows.push({ won: true, source: 'amistoso', partner_key: 'u-marce', opp1_key: 'a', opp2_key: 'b' });
+  const out = peopleStats(rows);
+  assert.deepEqual(out.partners.map((p) => [p.key, p.partidos, p.victorias]), [['u-marce', 13, 9]]);
+  assert.deepEqual(out.rivals.map((r) => [r.key, r.partidos, r.victorias]), [['p-fabi', 15, 8]]);
+  assert.deepEqual(out.formats, { liga: { partidos: 12, victorias: 8 }, americano: { partidos: 3, victorias: 0 }, amistoso: { partidos: 1, victorias: 1 } });
+  assert.deepEqual(out.rounds, [{ round: 'final', partidos: 3, victorias: 0 }]);
+});

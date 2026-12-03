@@ -97,6 +97,8 @@ export function expandBracketMatches(rows) {
         club_id:          row.club_id ?? null,
         opp1_name:        other.names?.[0] ?? null,
         opp2_name:        other.names?.[1] ?? null,
+        opp1_key:         other.keys?.[0] ?? null,
+        opp2_key:         other.keys?.[1] ?? null,
         bracket_round:    m.round,
         bracket_plata:    !!m.plata,
       });
@@ -389,6 +391,10 @@ export function expandFriendlyMatches(rows, ownerId, viewerId = null) {
       club_id:          row.club_id ?? null,
       opp1_name:        rivals[0]?.name ?? null,
       opp2_name:        rivals[1]?.name ?? null,
+      opp1_key:         rivals[0] ? (rivals[0].user_id ?? `amistoso:${String(rivals[0].name ?? '').trim().toLowerCase()}`) : null,
+      opp2_key:         rivals[1] ? (rivals[1].user_id ?? `amistoso:${String(rivals[1].name ?? '').trim().toLowerCase()}`) : null,
+      opp1_username:    rivals[0]?.username ?? null,
+      opp2_username:    rivals[1]?.username ?? null,
     });
   }
   return out;
@@ -452,4 +458,62 @@ export function publicMatchList(list) {
     .map(({ visible, ...m }) => (visible === false
       ? { ...m, tournament_id: null, group_id: null, tournament_name: null, tournament_format: null, group_name: null, private_group: true }
       : m));
+}
+
+/** Compañeros con los que jugó al menos esta cantidad de partidos para mostrar su %. */
+export const MIN_PARTNER = 10;
+/** Rivales enfrentados al menos esta cantidad de veces. */
+export const MIN_RIVAL = 5;
+const ROUND_ORDER = ['dieciseisavos', 'octavos', 'cuartos', 'semis', 'final'];
+
+/**
+ * Compañeros, rivales, formatos y rondas del cuadro (Jugador+). Una persona
+ * se identifica por su usuario si tiene cuenta y, si no, por su ficha en cada
+ * categoría (decisión de Fabri 2026-12-03: no fusionar homónimos).
+ * @param {Array} matches filas con { won|result, tournament_format, source,
+ *   partner_key, partner_name, partner_username, opp1_key, opp1_name,
+ *   opp1_username, opp2_key, opp2_name, opp2_username, bracket_round }
+ */
+export function peopleStats(matches = [], { limit = 6 } = {}) {
+  const partners = new Map();
+  const rivals = new Map();
+  const formats = {};
+  const rounds = {};
+  const add = (map, key, name, username, won) => {
+    if (!key) return;
+    const k = String(key);
+    const row = map.get(k) ?? { key: k, name: name ?? null, username: username ?? null, partidos: 0, victorias: 0 };
+    row.partidos += 1;
+    if (won) row.victorias += 1;
+    if (!row.username && username) row.username = username;
+    if (!row.name && name) row.name = name;
+    map.set(k, row);
+  };
+  for (const m of matches) {
+    const won = m.won ?? m.result === 'win';
+    add(partners, m.partner_key, m.partner_name, m.partner_username, won);
+    add(rivals, m.opp1_key, m.opp1_name, m.opp1_username, won);
+    add(rivals, m.opp2_key, m.opp2_name, m.opp2_username, won);
+    const f = m.source === 'amistoso' ? 'amistoso' : m.tournament_format;
+    if (f) {
+      formats[f] ??= { partidos: 0, victorias: 0 };
+      formats[f].partidos += 1;
+      if (won) formats[f].victorias += 1;
+    }
+    if (m.bracket_round && ROUND_ORDER.includes(m.bracket_round)) {
+      rounds[m.bracket_round] ??= { partidos: 0, victorias: 0 };
+      rounds[m.bracket_round].partidos += 1;
+      if (won) rounds[m.bracket_round].victorias += 1;
+    }
+  }
+  const pct = (r) => (r.partidos > 0 ? r.victorias / r.partidos : 0);
+  return {
+    partners: [...partners.values()].filter((r) => r.partidos >= MIN_PARTNER)
+      .sort((a, b) => b.partidos - a.partidos).slice(0, limit),
+    // Los que más enfrentó; a igualdad, el balance más parejo primero no importa.
+    rivals: [...rivals.values()].filter((r) => r.partidos >= MIN_RIVAL)
+      .sort((a, b) => b.partidos - a.partidos || pct(a) - pct(b)).slice(0, limit),
+    formats,
+    rounds: ROUND_ORDER.filter((r) => rounds[r]).map((r) => ({ round: r, ...rounds[r] })),
+  };
 }
