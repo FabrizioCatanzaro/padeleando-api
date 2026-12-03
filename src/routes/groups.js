@@ -17,6 +17,7 @@ import {
   countBracketPlayed, expandFriendlyMatches, addFriendlyStatsByUser,
 } from '../lib/profileStats.js';
 import { PLAYER_PLANS, ORGANIZER_PLANS } from '../lib/planCatalog.js';
+import { organizerQueries, buildOrganizer } from '../lib/organizerProfile.js';
 
 // GET /api/groups — solo los del usuario autenticado
 router.get('/', requireAuth, async (req, res, next) => {
@@ -234,6 +235,8 @@ router.get('/user/:username', optionalAuth, async (req, res, next) => {
       ownedClubs,
       friendlyRows,
       followFriendlyRows,
+      organizerRows,
+      organizerPlayers,
     ] = await Promise.all([
     sql`
       SELECT
@@ -709,6 +712,9 @@ router.get('/user/:username', optionalAuth, async (req, res, next) => {
       WHERE fm.status = 'confirmado' AND p.user_id IN (SELECT uid FROM circle)
       GROUP BY p.user_id
     ` : [],
+
+    // Organizador: no depende del filtro de origen, viaja sólo con "todos".
+    ...(source === 'todos' ? organizerQueries(sql, owner.id) : [[], []]),
     ]);
 
     // Filtro "Amistosos": lo de torneos queda en cero.
@@ -873,6 +879,7 @@ router.get('/user/:username', optionalAuth, async (req, res, next) => {
       recent_matches: publicRecent,
       frequent_partners: mergeFrequentPartners(frequentPartners, extraMatches),
       ...(withFriendlies && { amistosos: friendlyMatches.length }),
+      ...(source === 'todos' && { organizer: buildOrganizer(organizerRows, organizerPlayers, { isOwner }) }),
     });
   } catch (err) { next(err); }
 });
