@@ -17,7 +17,7 @@ import {
   countBracketPlayed, expandFriendlyMatches, addFriendlyStatsByUser,
 } from '../lib/profileStats.js';
 import { PLAYER_PLANS, ORGANIZER_PLANS } from '../lib/planCatalog.js';
-import { organizerQueries, buildOrganizer } from '../lib/organizerProfile.js';
+import { organizerQueries, buildOrganizer, championsByTournament } from '../lib/organizerProfile.js';
 
 // GET /api/groups — solo los del usuario autenticado
 router.get('/', requireAuth, async (req, res, next) => {
@@ -237,6 +237,8 @@ router.get('/user/:username', optionalAuth, async (req, res, next) => {
       followFriendlyRows,
       organizerRows,
       organizerPlayers,
+      organizerFinals,
+      organizerLeagueRows,
     ] = await Promise.all([
     sql`
       SELECT
@@ -445,9 +447,12 @@ router.get('/user/:username', optionalAuth, async (req, res, next) => {
         m.played_at,
         m.score1,
         m.score2,
+        m.sets,
+        m.sets_format,
         t.id   AS tournament_id,
         t.group_id,
         t.name AS tournament_name,
+        t.format AS tournament_format,
         g.name AS group_name,
         -- Una categoría privada no publica el nombre ni el enlace de sus jornadas.
         COALESCE(
@@ -539,6 +544,7 @@ router.get('/user/:username', optionalAuth, async (req, res, next) => {
         t.id        AS tournament_id,
         t.group_id,
         t.name      AS tournament_name,
+        t.format    AS tournament_format,
         g.name      AS group_name,
         t.club_id,
         COALESCE(t.event_date, t.created_at::date)::text AS day,
@@ -714,7 +720,7 @@ router.get('/user/:username', optionalAuth, async (req, res, next) => {
     ` : [],
 
     // Organizador: no depende del filtro de origen, viaja sólo con "todos".
-    ...(source === 'todos' ? organizerQueries(sql, owner.id) : [[], []]),
+    ...(source === 'todos' ? organizerQueries(sql, owner.id) : [[], [], [], []]),
     ]);
 
     // Filtro "Amistosos": lo de torneos queda en cero.
@@ -763,7 +769,7 @@ router.get('/user/:username', optionalAuth, async (req, res, next) => {
     // publica de qué jornada salió: sin nombre y sin ids con los que abrirla.
     const publicRecent = allRecent.map(({ visible, ...m }) =>
       visible === false
-        ? { ...m, tournament_id: null, group_id: null, tournament_name: null, group_name: null, private_group: true }
+        ? { ...m, tournament_id: null, group_id: null, tournament_name: null, tournament_format: null, group_name: null, private_group: true }
         : m,
     );
 
@@ -879,7 +885,9 @@ router.get('/user/:username', optionalAuth, async (req, res, next) => {
       recent_matches: publicRecent,
       frequent_partners: mergeFrequentPartners(frequentPartners, extraMatches),
       ...(withFriendlies && { amistosos: friendlyMatches.length }),
-      ...(source === 'todos' && { organizer: buildOrganizer(organizerRows, organizerPlayers, { isOwner }) }),
+      ...(source === 'todos' && { organizer: buildOrganizer(organizerRows, organizerPlayers, {
+        isOwner, champions: championsByTournament(organizerFinals, organizerLeagueRows),
+      }) }),
     });
   } catch (err) { next(err); }
 });

@@ -3,6 +3,7 @@
 // Las consultas viven en organizerQueries; el armado es puro y tiene tests
 // (test/organizerProfile.test.js).
 import { countBracketPlayed } from './profileStats.js';
+import { comparePairRows } from './tournamentLogic.js';
 import { resolveSignup } from './signup.js';
 import { availability, capacityInPlayers } from './registrations.js';
 
@@ -70,7 +71,89 @@ export function organizerQueries(sql, ownerId) {
              OR EXISTS (SELECT 1 FROM group_collaborators gc WHERE gc.group_id = g.id AND gc.user_id = ${ownerId}))
         AND p.user_id IS DISTINCT FROM ${ownerId}
     `,
+    // Campeones por cuadro: la pareja que ganó la final (americano, copa, liga con playoffs).
+    sql`
+      SELECT t.id AS tournament_id,
+             COALESCE(u1.name, p1.name) AS p1_name, u1.username AS p1_username,
+             COALESCE(u2.name, p2.name) AS p2_name, u2.username AS p2_username
+      FROM tournaments t
+      JOIN groups g  ON g.id = t.group_id
+      JOIN pairs pr  ON pr.tournament_id = t.id AND pr.id = (t.bracket->'final'->>'winner_id')
+      JOIN players p1 ON p1.id = pr.p1_id LEFT JOIN users u1 ON u1.id = p1.user_id
+      JOIN players p2 ON p2.id = pr.p2_id LEFT JOIN users u2 ON u2.id = p2.user_id
+      WHERE t.status = 'finished'
+        AND (g.user_id = ${ownerId}
+             OR EXISTS (SELECT 1 FROM group_collaborators gc WHERE gc.group_id = g.id AND gc.user_id = ${ownerId}))
+    `,
+    // Liga sin cuadro: la tabla de cada una, por jugador; el campeón lo resuelve leagueChampions.
+    sql`
+      SELECT t.id AS tournament_id, pl.id AS player_id,
+             COALESCE(u.name, pl.name) AS name, u.username,
+             COUNT(m.id)::int AS pj,
+             COALESCE(SUM(CASE
+               WHEN (m.team1_p1 = pl.id OR m.team1_p2 = pl.id) AND m.score1 > m.score2 THEN 1
+               WHEN (m.team2_p1 = pl.id OR m.team2_p2 = pl.id) AND m.score2 > m.score1 THEN 1
+               ELSE 0 END), 0)::int AS pg,
+             COALESCE(SUM(CASE
+               WHEN (m.team1_p1 = pl.id OR m.team1_p2 = pl.id) THEN m.score1 - m.score2
+               ELSE m.score2 - m.score1 END), 0)::int AS diff,
+             COALESCE(SUM(CASE
+               WHEN (m.team1_p1 = pl.id OR m.team1_p2 = pl.id) THEN m.score1
+               ELSE m.score2 END), 0)::int AS gf,
+             COALESCE(SUM(CASE
+               WHEN (m.team1_p1 = pl.id OR m.team1_p2 = pl.id) AND m.score1 > m.score2 THEN t.points_win
+               WHEN (m.team2_p1 = pl.id OR m.team2_p2 = pl.id) AND m.score2 > m.score1 THEN t.points_win
+               WHEN m.id IS NOT NULL AND NOT m.walkover THEN t.points_loss
+               ELSE 0 END), 0)::int AS pts
+      FROM tournaments t
+      JOIN groups g ON g.id = t.group_id
+      JOIN tournament_players tp ON tp.tournament_id = t.id
+      JOIN players pl ON pl.id = tp.player_id
+      LEFT JOIN users u ON u.id = pl.user_id
+      LEFT JOIN matches m ON m.tournament_id = t.id
+        AND m.score1 <> m.score2
+        AND (m.team1_p1 = pl.id OR m.team1_p2 = pl.id OR m.team2_p1 = pl.id OR m.team2_p2 = pl.id)
+      WHERE t.status = 'finished' AND t.format = 'liga' AND t.bracket IS NULL
+        AND (g.user_id = ${ownerId}
+             OR EXISTS (SELECT 1 FROM group_collaborators gc WHERE gc.group_id = g.id AND gc.user_id = ${ownerId}))
+      GROUP BY t.id, pl.id, u.name, u.username
+    `,
   ];
+}
+
+/**
+ * Campeones de cada liga sin cuadro: los primeros de la tabla con el mismo
+ * desempate que la jornada. Empatados en todo, comparten el título.
+ * @returns {Map<string, {name, username}[]>}
+ */
+export function leagueChampions(rows = []) {
+  const asRow = (p) => ({ points: p.pts ?? 0, wins: p.pg, diff: p.diff, played: p.pj, gf: p.gf ?? 0, pair_id: '' });
+  const byT = new Map();
+  for (const r of rows) {
+    if (r.pj <= 0) continue;
+    if (!byT.has(r.tournament_id)) byT.set(r.tournament_id, []);
+    byT.get(r.tournament_id).push(r);
+  }
+  const out = new Map();
+  for (const [id, list] of byT) {
+    const sorted = [...list].sort((a, b) => comparePairRows(asRow(a), asRow(b)));
+    if (sorted[0].pg <= 0) continue;
+    const top = sorted.filter((p) => comparePairRows(asRow(p), asRow(sorted[0])) === 0);
+    out.set(id, top.map((p) => ({ name: p.name, username: p.username ?? null })));
+  }
+  return out;
+}
+
+/** Campeones por torneo: cuadro y liga juntos. */
+export function championsByTournament(finals = [], leagueRows = []) {
+  const out = leagueChampions(leagueRows);
+  for (const f of finals) {
+    out.set(f.tournament_id, [
+      { name: f.p1_name, username: f.p1_username ?? null },
+      { name: f.p2_name, username: f.p2_username ?? null },
+    ]);
+  }
+  return out;
 }
 
 /** Un torneo sin finalizar y sin movimiento hace STALE_DAYS días quedó abandonado. */
@@ -107,10 +190,10 @@ function signupOf(t, now) {
 /**
  * @param {object[]} rows      torneos de organizerQueries[0]
  * @param {object[]} players   pares {tournament_id, player_key}
- * @param {{ isOwner: boolean, now?: Date }} opts
+ * @param {{ isOwner: boolean, now?: Date, champions?: Map }} opts  champions de championsByTournament
  * @returns {object|null}      null si nunca organizó un torneo
  */
-export function buildOrganizer(rows, players, { isOwner, now = new Date() }) {
+export function buildOrganizer(rows, players, { isOwner, now = new Date(), champions = new Map() }) {
   if (!rows?.length) return null;
 
   const finished = rows.filter((t) => t.status === 'finished');
@@ -158,6 +241,7 @@ export function buildOrganizer(rows, players, { isOwner, now = new Date() }) {
     group_name: t.group_name,
     club_name: t.club_name ?? null,
     role: t.role,
+    champions: t.status === 'finished' ? champions.get(t.id) ?? [] : [],
   });
 
   const upcoming = visible

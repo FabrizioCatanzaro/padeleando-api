@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildOrganizer, isStale } from '../src/lib/organizerProfile.js';
+import { buildOrganizer, isStale, championsByTournament } from '../src/lib/organizerProfile.js';
 
 const NOW = new Date('2026-12-03T15:00:00Z');
 
@@ -83,4 +83,18 @@ test('próximos: inscripción abierta, sin números de cupo', () => {
   assert.deepEqual(o.proximos.map((p) => p.id), ['a']);
   assert.equal(o.proximos[0].signup.availability, 'few');
   assert.equal('capacity' in o.proximos[0].signup, false);
+});
+
+test('campeones: final del cuadro y primeros de la liga, con empate compartido', () => {
+  const finals = [{ tournament_id: 'cup', p1_name: 'Gabi', p1_username: 'gabi', p2_name: 'Jorge', p2_username: null }];
+  const row = (id, name, pts, pg, diff) => ({ tournament_id: 'lig', player_id: id, name, username: null, pj: 5, pg, diff, gf: 30, pts });
+  const leagueRows = [row('a', 'Ana', 9, 3, 5), row('b', 'Bea', 9, 3, 5), row('c', 'Caro', 6, 2, 1)];
+  const champs = championsByTournament(finals, leagueRows);
+  assert.deepEqual(champs.get('cup').map((c) => c.name), ['Gabi', 'Jorge']);
+  assert.deepEqual(champs.get('lig').map((c) => c.name), ['Ana', 'Bea']);
+
+  const rows = [t({ id: 'cup', status: 'finished' }), t({ id: 'x' })];
+  const o = buildOrganizer(rows, [], { isOwner: false, now: NOW, champions: champs });
+  assert.equal(o.historial.find((h) => h.id === 'cup').champions.length, 2);
+  assert.deepEqual(o.historial.find((h) => h.id === 'x').champions, []);
 });
