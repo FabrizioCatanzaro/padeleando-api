@@ -4,7 +4,7 @@
 
 Express REST API backing PADELEANDO, a padel tournament platform. It serves categories (`groups`) and jornadas (`tournaments`) in three formats (Liga/Americano/Copa) and two modes (free players / fixed pairs), plus players, pairs, matches, knockout bracket, photo galleries, invitations, co-organizers, clubs, follows, notifications, public profiles, subscriptions and an admin dashboard.
 
-The **React frontend lives in a separate repo** (`c:\Users\Fabry\Programacion\padeliando`) — not a monorepo. That repo's `CLAUDE.md` documents the product and the client-side conventions; read it whenever a change crosses the wire.
+The **React frontend lives in a separate repo** (`c:\Users\Fabry\Programacion\padeleando`) — not a monorepo. That repo's `CLAUDE.md` documents the product and the client-side conventions; read it whenever a change crosses the wire.
 
 ---
 
@@ -21,7 +21,7 @@ The **React frontend lives in a separate repo** (`c:\Users\Fabry\Programacion\pa
 - **The friendly schema is in production since that deploy**: `db:init` creates `friendly_matches`, `friendly_match_players` and `friendly_match_proposals`, widens `notifications_type_check` and adds `uq_friendly_reminder`. It was tested on a Neon branch that has been deleted.
 - **Sprint before: Copa** — merged to `main` (front PR #44, API PR #37). It shipped the Copa format (groups + playoffs, or direct bracket, copa de plata, prizes, per-player WhatsApp/availability), the redesigned tournament setup (`Setup.jsx`: format cards with photos, config/info sub-steps, segmented `StepBar`, one-row pair loader, summary aside), WhatsApp for the multi-day liga, and the mail domain change to `soporte@padeleando.ar` (Resend now sends from `padeleando.ar`). Design doc: https://claude.ai/artifact/X8KtqZZQamuNXRxhBDqftw
 - **Production DB already has the Copa schema** (`copa_config`, `bracket_plata`, `pairs.zona`, `tournament_players` data columns, `court_id`, `tournament_prizes`). `db:init` re-applies it as a no-op.
-- **Local dev points at the production database** (`padeliando-api/.env`, backed up in `produccion.env`). For risky work, create a Neon branch of `production` (project `weathered-morning-55905272`), point `.env` at it, and delete the branch when done. Test data is named `TEST …` and deleted at the end.
+- **Local dev points at the production database** (`padeleando-api/.env`, backed up in `produccion.env`). For risky work, create a Neon branch of `production` (project `weathered-morning-55905272`), point `.env` at it, and delete the branch when done. Test data is named `TEST …` and deleted at the end.
 - **Git flow:** feature branch from `staging` → commits authored by Fabrizio Catanzaro → `merge --ff-only` into `staging` → Fabrizio pushes and opens the PR `staging` → `main`. Never commit `.claude/` or `.mcp.json`.
 - **Open items:**
   - Navegación follow-ups: Feed and Ranking in Padeleros; unconfirmed club bookings in `/me/agenda`'s pending list once bookings ship; a player directory endpoint with a category filter.
