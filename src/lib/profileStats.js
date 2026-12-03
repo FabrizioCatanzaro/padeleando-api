@@ -44,7 +44,7 @@ export function expandBracketMatches(rows) {
 
   for (const row of rows) {
     const pairById = Object.fromEntries((row.pairs ?? []).map((p) => [String(p.id), p]));
-    const matches = cuadrosDe(row).flatMap(([b, pre]) => bracketNodes(b).map((m) => ({ ...m, key: `${pre}${m.id}` })));
+    const matches = cuadrosDe(row).flatMap(([b, pre]) => bracketNodes(b).map((m) => ({ ...m, key: `${pre}${m.id}`, plata: pre === 'plata:' })));
 
     for (const m of matches) {
       if (m.winner_id == null || m.pair1_id == null || m.pair2_id == null) continue;
@@ -98,6 +98,7 @@ export function expandBracketMatches(rows) {
         opp1_name:        other.names?.[0] ?? null,
         opp2_name:        other.names?.[1] ?? null,
         bracket_round:    m.round,
+        bracket_plata:    !!m.plata,
       });
     }
   }
@@ -178,31 +179,27 @@ export function mergeFrequentPartners(partners, bracketMatches, limit = 5) {
     .slice(0, limit);
 }
 
-const PERFECT_SET = 6;
-
-/** Un set 6-0 a favor de quien lo ganó. */
-function isPerfectSet(set) {
-  if (!set) return false;
-  const hi = Math.max(set.s1, set.s2), lo = Math.min(set.s1, set.s2);
-  return hi === PERFECT_SET && lo === 0;
-}
-
 /**
- * Paliza: 6-0 si el partido es a un set, o todos los sets 6-0 si es a tres.
- * @param {Array} rows { my_score, opp_score, sets, sets_format, won }
+ * Blanqueo: el rival no hizo ningún game. A un set, el marcador termina N-0;
+ * al mejor de tres, el perdedor no ganó games en ningún set. Antes se pedía un
+ * 6-0, pero las ligas se juegan a 3, 4 o 6 games y casi nunca aparecía.
+ * @param {Array} rows { my_score, opp_score, sets, sets_format }
  */
 export function countBlowouts(rows) {
-  let ganadas = 0, sufridas = 0;
+  let dados = 0, sufridos = 0;
   for (const r of rows) {
-    const sets = Array.isArray(r.sets) ? r.sets.filter((s) => s && (s.s1 > 0 || s.s2 > 0)) : [];
-    const perfect = r.sets_format === 3 && sets.length > 0
-      ? sets.every(isPerfectSet)
-      : Math.max(r.my_score, r.opp_score) === PERFECT_SET && Math.min(r.my_score, r.opp_score) === 0;
-    if (!perfect) continue;
-    if (r.my_score > r.opp_score) ganadas++;
-    else sufridas++;
+    if (r.my_score === r.opp_score) continue;
+    const sets = Array.isArray(r.sets) ? r.sets.filter((s) => s && s.s1 != null && s.s2 != null && (s.s1 > 0 || s.s2 > 0)) : [];
+    const blank = r.sets_format === 3 && sets.length > 0
+      ? sets.every((st) => Math.min(st.s1, st.s2) === 0 && (r.my_score > r.opp_score
+          ? (r.is_team1 === false ? st.s1 : st.s2) === 0
+          : (r.is_team1 === false ? st.s2 : st.s1) === 0))
+      : Math.min(r.my_score, r.opp_score) === 0;
+    if (!blank) continue;
+    if (r.my_score > r.opp_score) dados++;
+    else sufridos++;
   }
-  return { palizas_ganadas: ganadas, palizas_sufridas: sufridas };
+  return { blanqueos_dados: dados, blanqueos_sufridos: sufridos };
 }
 
 /**
@@ -407,4 +404,52 @@ export function addFriendlyStatsByUser(byUser, rows) {
     byUser.set(key, row);
   }
   return byUser;
+}
+
+/** Finales del cuadro (oro y plata) que jugó el usuario. Van en el plan gratis. */
+export function finalsSummary(bracketMatches = []) {
+  const finals = bracketMatches.filter((m) => m.bracket_round === 'final');
+  return {
+    finales_jugadas: finals.length,
+    finales_ganadas: finals.filter((m) => m.result === 'win').length,
+  };
+}
+
+/**
+ * Primer y último torneo jugado, a partir de tournamentSpanQuery. Un torneo de
+ * una categoría privada da la fecha pero no el nombre.
+ */
+export function tournamentSpan(rows = []) {
+  if (!rows.length) return { primer_torneo: null, ultimo_torneo: null };
+  const pick = (r, day) => ({
+    date: day,
+    tournament_id: r.visible ? r.id : null,
+    group_id:      r.visible ? r.group_id : null,
+    name:          r.visible ? r.name : null,
+  });
+  const first = [...rows].sort((a, b) => (a.first_day < b.first_day ? -1 : a.first_day > b.first_day ? 1 : 0))[0];
+  const last  = [...rows].sort((a, b) => (a.last_day > b.last_day ? -1 : a.last_day < b.last_day ? 1 : 0))[0];
+  return { primer_torneo: pick(first, first.first_day), ultimo_torneo: pick(last, last.last_day) };
+}
+
+/** 'YYYY-MM' del primero de los últimos `n` meses, contando el actual. */
+export function recentMonthLimit(n, now = new Date()) {
+  const d = new Date(now.getFullYear(), now.getMonth() - (n - 1), 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+/**
+ * Historial público: intercala por fecha (dentro de un día, el cuadro primero)
+ * y le saca nombre e ids a los partidos de categorías privadas.
+ */
+export function publicMatchList(list) {
+  return [...list]
+    .sort((a, b) => {
+      const da = dayKey(a.played_at), db = dayKey(b.played_at);
+      if (da !== db) return da > db ? -1 : 1;
+      return (b.bracket_round ? 1 : 0) - (a.bracket_round ? 1 : 0);
+    })
+    .map(({ visible, ...m }) => (visible === false
+      ? { ...m, tournament_id: null, group_id: null, tournament_name: null, tournament_format: null, group_name: null, private_group: true }
+      : m));
 }

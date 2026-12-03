@@ -5,7 +5,9 @@ const router = Router();
 import { requireAuth, optionalAuth } from '../middleware/auth.js';
 import { getActiveSubscription } from './subscriptions.js';
 import { ANON_ID } from '../lib/deleteUser.js';
-import { championCountsQuery, leagueTitleRowsQuery } from '../lib/profileQueries.js';
+import {
+  championCountsQuery, leagueTitleRowsQuery, matchListQuery, bracketRowsQuery, friendlyRowsQuery, tournamentSpanQuery,
+} from '../lib/profileQueries.js';
 import { parseSignupFields } from '../lib/signup.js';
 import { publicProfileFields, ageFrom } from '../lib/profile.js';
 import { groupQuotaError } from '../lib/plan.js';
@@ -15,6 +17,7 @@ import {
   expandBracketMatches, countLeagueTitles, calcStreaks, mergeActivity, mergeFrequentPartners,
   mergeWeekdayAndClub, countBlowouts, countSetStats, bracketStatsByUser, buildFollowRanking, dayKey,
   countBracketPlayed, expandFriendlyMatches, addFriendlyStatsByUser,
+  finalsSummary, tournamentSpan, recentMonthLimit, publicMatchList,
 } from '../lib/profileStats.js';
 import { PLAYER_PLANS, ORGANIZER_PLANS } from '../lib/planCatalog.js';
 import { organizerQueries, buildOrganizer, championsByTournament } from '../lib/organizerProfile.js';
@@ -168,6 +171,34 @@ router.get('/favorites', requireAuth, async (req, res, next) => {
   } catch (err) { next(err); }
 });
 
+// GET /api/groups/user/:username/matches — historial completo del perfil
+// (torneos, cuadros y amistosos), con la misma privacidad que recent_matches.
+// Lo usan las páginas de historial y de finales.
+router.get('/user/:username/matches', optionalAuth, async (req, res, next) => {
+  try {
+    const sql = getDb();
+    const [owner] = await sql`
+      SELECT id, name, first_name, last_name, username, avatar_url
+      FROM users WHERE username = ${req.params.username}
+    `;
+    if (!owner || owner.id === ANON_ID) return res.status(404).json({ error: 'Usuario no encontrado' });
+    const isOwner  = req.user?.id === owner.id;
+    const viewerId = req.user?.id ?? null;
+
+    const [rows, bracketRows, friendlyRows] = await Promise.all([
+      matchListQuery(sql, { ownerId: owner.id, viewerId, isOwner, limit: null }),
+      bracketRowsQuery(sql, { ownerId: owner.id, viewerId, isOwner }),
+      friendlyRowsQuery(sql, owner.id),
+    ]);
+    const matches = publicMatchList([
+      ...rows,
+      ...expandBracketMatches(bracketRows),
+      ...expandFriendlyMatches(friendlyRows, owner.id, viewerId),
+    ]);
+    res.json({ owner, matches });
+  } catch (err) { next(err); }
+});
+
 // GET /api/groups/user/:username — perfil público de otro usuario
 router.get('/user/:username', optionalAuth, async (req, res, next) => {
   try {
@@ -235,6 +266,7 @@ router.get('/user/:username', optionalAuth, async (req, res, next) => {
       ownedClubs,
       friendlyRows,
       followFriendlyRows,
+      tournamentSpans,
       organizerRows,
       organizerPlayers,
       organizerFinals,
@@ -398,8 +430,8 @@ router.get('/user/:username', optionalAuth, async (req, res, next) => {
       ORDER BY m.played_at::date ASC
     ` : [],
 
-    // Estadísticas mensuales (últimos 12 meses)
-    wantAdvanced ? sql`
+    // Estadísticas mensuales (últimos 12 meses). El plan gratis ve los últimos 4.
+    sql`
       SELECT
         TO_CHAR(DATE_TRUNC('month', m.played_at), 'YYYY-MM') AS month,
         COUNT(m.id)::int AS partidos,
@@ -415,7 +447,7 @@ router.get('/user/:username', optionalAuth, async (req, res, next) => {
         AND m.played_at >= DATE_TRUNC('month', NOW()) - INTERVAL '11 months'
       GROUP BY DATE_TRUNC('month', m.played_at)
       ORDER BY DATE_TRUNC('month', m.played_at) ASC
-    ` : [],
+    `,
 
     sql`
       SELECT
@@ -441,73 +473,7 @@ router.get('/user/:username', optionalAuth, async (req, res, next) => {
     // Campeón por cuadro = ganó la final (winner_id es un pair_id): americano, copa y liga con playoffs.
     championCountsQuery(sql, owner.id),
 
-    sql`
-      SELECT
-        m.id,
-        m.played_at,
-        m.score1,
-        m.score2,
-        m.sets,
-        m.sets_format,
-        t.id   AS tournament_id,
-        t.group_id,
-        t.name AS tournament_name,
-        t.format AS tournament_format,
-        g.name AS group_name,
-        -- Una categoría privada no publica el nombre ni el enlace de sus jornadas.
-        COALESCE(
-          g.is_public
-          OR ${isOwner}::boolean
-          OR g.user_id = ${viewerId}::text
-          OR EXISTS (SELECT 1 FROM group_collaborators gc
-                     WHERE gc.group_id = g.id AND gc.user_id = ${viewerId}::text)
-          OR EXISTS (SELECT 1 FROM players vp
-                     JOIN tournament_players vtp ON vtp.player_id = vp.id
-                     WHERE vp.user_id = ${viewerId}::text AND vtp.tournament_id = t.id),
-          false
-        ) AS visible,
-        CASE
-          WHEN m.score1 > m.score2 AND (m.team1_p1 = p.id OR m.team1_p2 = p.id) THEN 'win'
-          WHEN m.score2 > m.score1 AND (m.team2_p1 = p.id OR m.team2_p2 = p.id) THEN 'win'
-          WHEN m.score1 = m.score2 THEN 'draw'
-          ELSE 'loss'
-        END AS result,
-        CASE
-          WHEN m.team1_p1 = p.id OR m.team1_p2 = p.id THEN m.score1
-          ELSE m.score2
-        END AS my_score,
-        CASE
-          WHEN m.team1_p1 = p.id OR m.team1_p2 = p.id THEN m.score2
-          ELSE m.score1
-        END AS opp_score,
-        CASE
-          WHEN m.team1_p1 = p.id THEN COALESCE(u1b.name, pb.name)
-          WHEN m.team1_p2 = p.id THEN COALESCE(u1a.name, pa.name)
-          WHEN m.team2_p1 = p.id THEN COALESCE(u2b.name, pd.name)
-          WHEN m.team2_p2 = p.id THEN COALESCE(u2a.name, pc.name)
-        END AS partner_name,
-        CASE
-          WHEN m.team1_p1 = p.id OR m.team1_p2 = p.id THEN COALESCE(u2a.name, pc.name)
-          ELSE COALESCE(u1a.name, pa.name)
-        END AS opp1_name,
-        CASE
-          WHEN m.team1_p1 = p.id OR m.team1_p2 = p.id THEN COALESCE(u2b.name, pd.name)
-          ELSE COALESCE(u1b.name, pb.name)
-        END AS opp2_name
-      FROM players p
-      JOIN matches m ON m.score1 <> m.score2 AND NOT m.walkover
-        AND (m.team1_p1 = p.id OR m.team1_p2 = p.id
-          OR m.team2_p1 = p.id OR m.team2_p2 = p.id)
-      JOIN tournaments t ON t.id = m.tournament_id
-      JOIN groups g ON g.id = t.group_id
-      JOIN players pa ON pa.id = m.team1_p1 LEFT JOIN users u1a ON u1a.id = pa.user_id
-      JOIN players pb ON pb.id = m.team1_p2 LEFT JOIN users u1b ON u1b.id = pb.user_id
-      JOIN players pc ON pc.id = m.team2_p1 LEFT JOIN users u2a ON u2a.id = pc.user_id
-      JOIN players pd ON pd.id = m.team2_p2 LEFT JOIN users u2b ON u2b.id = pd.user_id
-      WHERE p.user_id = ${owner.id}
-      ORDER BY m.played_at DESC, m.created_at DESC
-      LIMIT 20
-    `,
+    matchListQuery(sql, { ownerId: owner.id, viewerId, isOwner, limit: 20 }),
 
     sql`
       SELECT
@@ -539,49 +505,7 @@ router.get('/user/:username', optionalAuth, async (req, res, next) => {
     `,
 
     // Fase eliminatoria: vive en tournaments.bracket, no en la tabla matches.
-    sql`
-      SELECT
-        t.id        AS tournament_id,
-        t.group_id,
-        t.name      AS tournament_name,
-        t.format    AS tournament_format,
-        g.name      AS group_name,
-        t.club_id,
-        COALESCE(t.event_date, t.created_at::date)::text AS day,
-        t.bracket,
-        t.bracket_plata,
-        COALESCE(
-          g.is_public
-          OR ${isOwner}::boolean
-          OR g.user_id = ${viewerId}::text
-          OR EXISTS (SELECT 1 FROM group_collaborators gc
-                     WHERE gc.group_id = g.id AND gc.user_id = ${viewerId}::text)
-          OR EXISTS (SELECT 1 FROM players vp
-                     JOIN tournament_players vtp ON vtp.player_id = vp.id
-                     WHERE vp.user_id = ${viewerId}::text AND vtp.tournament_id = t.id),
-          false
-        ) AS visible,
-        (SELECT json_agg(json_build_object(
-            'id',       pr.id,
-            'mine',     COALESCE(p1.user_id = ${owner.id} OR p2.user_id = ${owner.id}, false),
-            'my_index', CASE WHEN p1.user_id = ${owner.id} THEN 0
-                             WHEN p2.user_id = ${owner.id} THEN 1 END,
-            'names',    json_build_array(COALESCE(u1.name, p1.name), COALESCE(u2.name, p2.name)),
-            'keys',     json_build_array(COALESCE(p1.user_id, p1.id), COALESCE(p2.user_id, p2.id))
-          ))
-         FROM pairs pr
-         JOIN players p1 ON p1.id = pr.p1_id LEFT JOIN users u1 ON u1.id = p1.user_id
-         JOIN players p2 ON p2.id = pr.p2_id LEFT JOIN users u2 ON u2.id = p2.user_id
-         WHERE pr.tournament_id = t.id) AS pairs
-      FROM tournaments t
-      JOIN groups g ON g.id = t.group_id
-      WHERE t.bracket IS NOT NULL
-        AND EXISTS (
-          SELECT 1 FROM pairs pr
-          JOIN players p ON p.id = pr.p1_id OR p.id = pr.p2_id
-          WHERE pr.tournament_id = t.id AND p.user_id = ${owner.id}
-        )
-    `,
+    bracketRowsQuery(sql, { ownerId: owner.id, viewerId, isOwner }),
 
     // Agregados por jugador de cada torneo terminado: el campeón lo resuelve
     // countLeagueTitles con la misma lógica que la tabla de posiciones.
@@ -688,22 +612,7 @@ router.get('/user/:username', optionalAuth, async (req, res, next) => {
     `,
 
     // Amistosos confirmados: se suman como los partidos del cuadro.
-    withFriendlies ? sql`
-      SELECT fm.id, fm.date::text AS day, fm.visibility, fm.score1, fm.score2, fm.sets_format, fm.sets, fm.club_id,
-             c.name AS club_name, c.location_name AS club_location, c.photo_url AS club_photo,
-             json_agg(json_build_object(
-               'team', p.team, 'position', p.position, 'user_id', p.user_id,
-               'name', COALESCE(u.name, p.guest_name), 'username', u.username, 'avatar_url', u.avatar_url
-             ) ORDER BY p.team, p.position) AS players
-      FROM friendly_matches fm
-      JOIN clubs c ON c.id = fm.club_id
-      JOIN friendly_match_players p ON p.match_id = fm.id
-      LEFT JOIN users u ON u.id = p.user_id
-      WHERE fm.status = 'confirmado'
-        AND EXISTS (SELECT 1 FROM friendly_match_players mp WHERE mp.match_id = fm.id AND mp.user_id = ${owner.id})
-      GROUP BY fm.id, c.name, c.location_name, c.photo_url
-      ORDER BY fm.date DESC
-    ` : [],
+    withFriendlies ? friendlyRowsQuery(sql, owner.id) : [],
 
     isOwner && withFriendlies ? sql`
       WITH circle AS (
@@ -718,6 +627,8 @@ router.get('/user/:username', optionalAuth, async (req, res, next) => {
       WHERE fm.status = 'confirmado' AND p.user_id IN (SELECT uid FROM circle)
       GROUP BY p.user_id
     ` : [],
+
+    tournamentSpanQuery(sql, { ownerId: owner.id, isOwner }),
 
     // Organizador: no depende del filtro de origen, viaja sólo con "todos".
     ...(source === 'todos' ? organizerQueries(sql, owner.id) : [[], [], [], []]),
@@ -738,6 +649,7 @@ router.get('/user/:username', optionalAuth, async (req, res, next) => {
       clubStats = [];
       followRows = followRows.map((r) => ({ ...r, partidos: 0, victorias: 0 }));
       followBracketRows = [];
+      tournamentSpans = [];
     }
     const friendlyMatches = expandFriendlyMatches(friendlyRows, owner.id, req.user?.id);
 
@@ -781,16 +693,13 @@ router.get('/user/:username', optionalAuth, async (req, res, next) => {
       d.setMonth(d.getMonth() - 11);
       return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
     })();
-    const merged = wantAdvanced
-      ? mergeActivity(
-          dailyActivity,
-          monthlyStats,
-          extraMatches.filter((m) => m.played_at && m.played_at >= dayLimit),
-        )
-      : { dailyActivity, monthlyStats };
-    if (wantAdvanced) {
-      merged.monthlyStats = merged.monthlyStats.filter((m) => m.month >= monthLimit);
-    }
+    // La serie mensual va para todos (el gratis ve 4 meses); la diaria, sólo con avanzadas.
+    const merged = mergeActivity(
+      dailyActivity,
+      monthlyStats,
+      extraMatches.filter((m) => m.played_at && m.played_at >= dayLimit),
+    );
+    merged.monthlyStats = merged.monthlyStats.filter((m) => m.month >= monthLimit);
 
     const { weekdayStats: weekdays, clubStats: clubs } =
       mergeWeekdayAndClub(weekdayStats, clubStats, extraMatches);
@@ -849,7 +758,6 @@ router.get('/user/:username', optionalAuth, async (req, res, next) => {
       ? {
           games_favor, games_contra, segundos_jugados, partidos_con_duracion,
           ajustados, ajustados_ganados,
-          racha_max: rachaMax,
           ...blowouts,
           sets: setStats,
         }
@@ -875,12 +783,17 @@ router.get('/user/:username', optionalAuth, async (req, res, next) => {
         titulos_liga:      titulosLiga,
         campeon_copa:      titulosCopa,
         titulos:           titulosLiga + titulosAmericano + titulosCopa,
+        racha_max:         rachaMax,
+        ...finalsSummary(bracketMatches),
         ...advancedStats,
       },
-      monthly_stats:  showAdvanced ? merged.monthlyStats  : [],
+      // Gratis: los últimos 4 meses de la temporada; con avanzadas, los 12.
+      monthly_stats:  showAdvanced ? merged.monthlyStats : merged.monthlyStats.filter((m) => m.month >= recentMonthLimit(4)),
       daily_activity: showAdvanced ? merged.dailyActivity : [],
       weekday_stats:  showAdvanced ? weekdays : [],
-      club_stats:     clubs,
+      // El % por club es de Jugador+: sin avanzadas viaja sólo la cantidad.
+      club_stats:     showAdvanced ? clubs : clubs.map(({ victorias: _v, ...c }) => c),
+      trayectoria:    tournamentSpan(tournamentSpans),
       follow_ranking: followRanking,
       recent_matches: publicRecent,
       frequent_partners: mergeFrequentPartners(frequentPartners, extraMatches),
