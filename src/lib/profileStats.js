@@ -44,7 +44,7 @@ export function expandBracketMatches(rows) {
 
   for (const row of rows) {
     const pairById = Object.fromEntries((row.pairs ?? []).map((p) => [String(p.id), p]));
-    const matches = cuadrosDe(row).flatMap(([b, pre]) => bracketNodes(b).map((m) => ({ ...m, key: `${pre}${m.id}` })));
+    const matches = cuadrosDe(row).flatMap(([b, pre]) => bracketNodes(b).map((m) => ({ ...m, key: `${pre}${m.id}`, plata: pre === 'plata:' })));
 
     for (const m of matches) {
       if (m.winner_id == null || m.pair1_id == null || m.pair2_id == null) continue;
@@ -77,6 +77,7 @@ export function expandBracketMatches(rows) {
         tournament_id:    row.tournament_id,
         group_id:         row.group_id,
         tournament_name:  row.tournament_name,
+        tournament_format: row.tournament_format ?? null,
         group_name:       row.group_name,
         visible:          row.visible !== false,
         result:           myScore > oppScore ? 'win' : myScore < oppScore ? 'loss' : 'draw',
@@ -96,7 +97,10 @@ export function expandBracketMatches(rows) {
         club_id:          row.club_id ?? null,
         opp1_name:        other.names?.[0] ?? null,
         opp2_name:        other.names?.[1] ?? null,
+        opp1_key:         other.keys?.[0] ?? null,
+        opp2_key:         other.keys?.[1] ?? null,
         bracket_round:    m.round,
+        bracket_plata:    !!m.plata,
       });
     }
   }
@@ -177,31 +181,27 @@ export function mergeFrequentPartners(partners, bracketMatches, limit = 5) {
     .slice(0, limit);
 }
 
-const PERFECT_SET = 6;
-
-/** Un set 6-0 a favor de quien lo ganó. */
-function isPerfectSet(set) {
-  if (!set) return false;
-  const hi = Math.max(set.s1, set.s2), lo = Math.min(set.s1, set.s2);
-  return hi === PERFECT_SET && lo === 0;
-}
-
 /**
- * Paliza: 6-0 si el partido es a un set, o todos los sets 6-0 si es a tres.
- * @param {Array} rows { my_score, opp_score, sets, sets_format, won }
+ * Blanqueo: el rival no hizo ningún game. A un set, el marcador termina N-0;
+ * al mejor de tres, el perdedor no ganó games en ningún set. Antes se pedía un
+ * 6-0, pero las ligas se juegan a 3, 4 o 6 games y casi nunca aparecía.
+ * @param {Array} rows { my_score, opp_score, sets, sets_format }
  */
 export function countBlowouts(rows) {
-  let ganadas = 0, sufridas = 0;
+  let dados = 0, sufridos = 0;
   for (const r of rows) {
-    const sets = Array.isArray(r.sets) ? r.sets.filter((s) => s && (s.s1 > 0 || s.s2 > 0)) : [];
-    const perfect = r.sets_format === 3 && sets.length > 0
-      ? sets.every(isPerfectSet)
-      : Math.max(r.my_score, r.opp_score) === PERFECT_SET && Math.min(r.my_score, r.opp_score) === 0;
-    if (!perfect) continue;
-    if (r.my_score > r.opp_score) ganadas++;
-    else sufridas++;
+    if (r.my_score === r.opp_score) continue;
+    const sets = Array.isArray(r.sets) ? r.sets.filter((s) => s && s.s1 != null && s.s2 != null && (s.s1 > 0 || s.s2 > 0)) : [];
+    const blank = r.sets_format === 3 && sets.length > 0
+      ? sets.every((st) => Math.min(st.s1, st.s2) === 0 && (r.my_score > r.opp_score
+          ? (r.is_team1 === false ? st.s1 : st.s2) === 0
+          : (r.is_team1 === false ? st.s2 : st.s1) === 0))
+      : Math.min(r.my_score, r.opp_score) === 0;
+    if (!blank) continue;
+    if (r.my_score > r.opp_score) dados++;
+    else sufridos++;
   }
-  return { palizas_ganadas: ganadas, palizas_sufridas: sufridas };
+  return { blanqueos_dados: dados, blanqueos_sufridos: sufridos };
 }
 
 /**
@@ -391,6 +391,10 @@ export function expandFriendlyMatches(rows, ownerId, viewerId = null) {
       club_id:          row.club_id ?? null,
       opp1_name:        rivals[0]?.name ?? null,
       opp2_name:        rivals[1]?.name ?? null,
+      opp1_key:         rivals[0] ? (rivals[0].user_id ?? `amistoso:${String(rivals[0].name ?? '').trim().toLowerCase()}`) : null,
+      opp2_key:         rivals[1] ? (rivals[1].user_id ?? `amistoso:${String(rivals[1].name ?? '').trim().toLowerCase()}`) : null,
+      opp1_username:    rivals[0]?.username ?? null,
+      opp2_username:    rivals[1]?.username ?? null,
     });
   }
   return out;
@@ -406,4 +410,123 @@ export function addFriendlyStatsByUser(byUser, rows) {
     byUser.set(key, row);
   }
   return byUser;
+}
+
+/** Finales del cuadro (oro y plata) que jugó el usuario. Van en el plan gratis. */
+export function finalsSummary(bracketMatches = []) {
+  const finals = bracketMatches.filter((m) => m.bracket_round === 'final');
+  return {
+    finales_jugadas: finals.length,
+    finales_ganadas: finals.filter((m) => m.result === 'win').length,
+  };
+}
+
+/**
+ * Primer y último torneo jugado, a partir de tournamentSpanQuery. Un torneo de
+ * una categoría privada da la fecha pero no el nombre.
+ */
+export function tournamentSpan(rows = []) {
+  if (!rows.length) return { primer_torneo: null, ultimo_torneo: null };
+  const pick = (r, day) => ({
+    date: day,
+    tournament_id: r.visible ? r.id : null,
+    group_id:      r.visible ? r.group_id : null,
+    name:          r.visible ? r.name : null,
+  });
+  const first = [...rows].sort((a, b) => (a.first_day < b.first_day ? -1 : a.first_day > b.first_day ? 1 : 0))[0];
+  const last  = [...rows].sort((a, b) => (a.last_day > b.last_day ? -1 : a.last_day < b.last_day ? 1 : 0))[0];
+  return { primer_torneo: pick(first, first.first_day), ultimo_torneo: pick(last, last.last_day) };
+}
+
+/** 'YYYY-MM' del primero de los últimos `n` meses, contando el actual. */
+export function recentMonthLimit(n, now = new Date()) {
+  const d = new Date(now.getFullYear(), now.getMonth() - (n - 1), 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+/**
+ * Historial público: intercala por fecha (dentro de un día, el cuadro primero)
+ * y le saca nombre e ids a los partidos de categorías privadas.
+ */
+export function publicMatchList(list) {
+  return [...list]
+    .sort((a, b) => {
+      const da = dayKey(a.played_at), db = dayKey(b.played_at);
+      if (da !== db) return da > db ? -1 : 1;
+      return (b.bracket_round ? 1 : 0) - (a.bracket_round ? 1 : 0);
+    })
+    .map(({ visible, ...m }) => (visible === false
+      ? { ...m, tournament_id: null, group_id: null, tournament_name: null, tournament_format: null, group_name: null, private_group: true }
+      : m));
+}
+
+/** Compañeros con los que jugó al menos esta cantidad de partidos para mostrar su %. */
+export const MIN_PARTNER = 10;
+/** Rivales enfrentados al menos esta cantidad de veces. */
+export const MIN_RIVAL = 5;
+/** Partidos mínimos contra alguien para ser rival favorito o némesis. */
+export const MIN_HIGHLIGHT_RIVAL = 3;
+const ROUND_ORDER = ['dieciseisavos', 'octavos', 'cuartos', 'semis', 'final'];
+
+/**
+ * Compañeros, rivales, formatos y rondas del cuadro (Jugador+). Una persona
+ * se identifica por su usuario si tiene cuenta y, si no, por su ficha en cada
+ * categoría (decisión de Fabri 2026-12-03: no fusionar homónimos).
+ * @param {Array} matches filas con { won|result, tournament_format, source,
+ *   partner_key, partner_name, partner_username, opp1_key, opp1_name,
+ *   opp1_username, opp2_key, opp2_name, opp2_username, bracket_round }
+ */
+export function peopleStats(matches = [], { limit = 6 } = {}) {
+  const partners = new Map();
+  const rivals = new Map();
+  const formats = {};
+  const rounds = {};
+  const add = (map, key, name, username, won) => {
+    if (!key) return;
+    const k = String(key);
+    const row = map.get(k) ?? { key: k, name: name ?? null, username: username ?? null, partidos: 0, victorias: 0 };
+    row.partidos += 1;
+    if (won) row.victorias += 1;
+    if (!row.username && username) row.username = username;
+    if (!row.name && name) row.name = name;
+    map.set(k, row);
+  };
+  for (const m of matches) {
+    const won = m.won ?? m.result === 'win';
+    add(partners, m.partner_key, m.partner_name, m.partner_username, won);
+    add(rivals, m.opp1_key, m.opp1_name, m.opp1_username, won);
+    add(rivals, m.opp2_key, m.opp2_name, m.opp2_username, won);
+    const f = m.source === 'amistoso' ? 'amistoso' : m.tournament_format;
+    if (f) {
+      formats[f] ??= { partidos: 0, victorias: 0 };
+      formats[f].partidos += 1;
+      if (won) formats[f].victorias += 1;
+    }
+    if (m.bracket_round && ROUND_ORDER.includes(m.bracket_round)) {
+      rounds[m.bracket_round] ??= { partidos: 0, victorias: 0 };
+      rounds[m.bracket_round].partidos += 1;
+      if (won) rounds[m.bracket_round].victorias += 1;
+    }
+  }
+  const pct = (r) => (r.partidos > 0 ? r.victorias / r.partidos : 0);
+  const losses = (r) => r.partidos - r.victorias;
+  const pickBy = (list, cmp) => (list.length ? [...list].sort(cmp)[0] : null);
+  const allPartners = [...partners.values()].filter((r) => r.partidos >= MIN_PARTNER);
+  const allRivals = [...rivals.values()].filter((r) => r.partidos >= MIN_HIGHLIGHT_RIVAL);
+  const favorite = pickBy(allRivals.filter((r) => r.victorias > 0), (a, b) => b.victorias - a.victorias || losses(a) - losses(b));
+  const nemesis = pickBy(allRivals.filter((r) => losses(r) > 0), (a, b) => losses(b) - losses(a) || a.victorias - b.victorias);
+  return {
+    // Mejor compañero: el % más alto desde 10 partidos juntos. Rival favorito:
+    // al que más veces le ganó. Némesis: el que más veces le ganó a él.
+    best_partner: pickBy(allPartners, (a, b) => pct(b) - pct(a) || b.partidos - a.partidos),
+    favorite_rival: favorite,
+    nemesis: nemesis && (!favorite || nemesis.key !== favorite.key) ? nemesis : null,
+    partners: [...partners.values()].filter((r) => r.partidos >= MIN_PARTNER)
+      .sort((a, b) => b.partidos - a.partidos).slice(0, limit),
+    // Los que más enfrentó; a igualdad, el balance más parejo primero no importa.
+    rivals: [...rivals.values()].filter((r) => r.partidos >= MIN_RIVAL)
+      .sort((a, b) => b.partidos - a.partidos || pct(a) - pct(b)).slice(0, limit),
+    formats,
+    rounds: ROUND_ORDER.filter((r) => rounds[r]).map((r) => ({ round: r, ...rounds[r] })),
+  };
 }
