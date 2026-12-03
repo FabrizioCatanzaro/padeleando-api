@@ -68,3 +68,16 @@ test('peopleStats: compañeros desde 10, rivales desde 5, formatos y rondas', as
   assert.deepEqual(out.formats, { liga: { partidos: 12, victorias: 8 }, americano: { partidos: 3, victorias: 0 }, amistoso: { partidos: 1, victorias: 1 } });
   assert.deepEqual(out.rounds, [{ round: 'final', partidos: 3, victorias: 0 }]);
 });
+
+test('peopleStats: mejor compañero, rival favorito y némesis', async () => {
+  const { peopleStats } = await import('../src/lib/profileStats.js');
+  const rows = [];
+  const push = (n, won, partner, opp) => { for (let i = 0; i < n; i++) rows.push({ won, partner_key: partner, partner_name: partner, opp1_key: opp, opp1_name: opp, opp2_key: null }); };
+  push(8, true, 'marce', 'fabi'); push(4, false, 'marce', 'fabi');      // Marcelo 8/12
+  push(9, true, 'gabi', 'jorge'); push(1, false, 'gabi', 'jorge');      // Gabi 9/10, a Jorge le ganó 9
+  push(1, true, 'otro', 'nemo'); push(6, false, 'otro', 'nemo');        // Nemo le ganó 6
+  const out = peopleStats(rows);
+  assert.equal(out.best_partner.key, 'gabi');
+  assert.equal(out.favorite_rival.key, 'jorge');
+  assert.equal(out.nemesis.key, 'nemo');
+});

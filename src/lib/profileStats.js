@@ -464,6 +464,8 @@ export function publicMatchList(list) {
 export const MIN_PARTNER = 10;
 /** Rivales enfrentados al menos esta cantidad de veces. */
 export const MIN_RIVAL = 5;
+/** Partidos mínimos contra alguien para ser rival favorito o némesis. */
+export const MIN_HIGHLIGHT_RIVAL = 3;
 const ROUND_ORDER = ['dieciseisavos', 'octavos', 'cuartos', 'semis', 'final'];
 
 /**
@@ -507,7 +509,18 @@ export function peopleStats(matches = [], { limit = 6 } = {}) {
     }
   }
   const pct = (r) => (r.partidos > 0 ? r.victorias / r.partidos : 0);
+  const losses = (r) => r.partidos - r.victorias;
+  const pickBy = (list, cmp) => (list.length ? [...list].sort(cmp)[0] : null);
+  const allPartners = [...partners.values()].filter((r) => r.partidos >= MIN_PARTNER);
+  const allRivals = [...rivals.values()].filter((r) => r.partidos >= MIN_HIGHLIGHT_RIVAL);
+  const favorite = pickBy(allRivals.filter((r) => r.victorias > 0), (a, b) => b.victorias - a.victorias || losses(a) - losses(b));
+  const nemesis = pickBy(allRivals.filter((r) => losses(r) > 0), (a, b) => losses(b) - losses(a) || a.victorias - b.victorias);
   return {
+    // Mejor compañero: el % más alto desde 10 partidos juntos. Rival favorito:
+    // al que más veces le ganó. Némesis: el que más veces le ganó a él.
+    best_partner: pickBy(allPartners, (a, b) => pct(b) - pct(a) || b.partidos - a.partidos),
+    favorite_rival: favorite,
+    nemesis: nemesis && (!favorite || nemesis.key !== favorite.key) ? nemesis : null,
     partners: [...partners.values()].filter((r) => r.partidos >= MIN_PARTNER)
       .sort((a, b) => b.partidos - a.partidos).slice(0, limit),
     // Los que más enfrentó; a igualdad, el balance más parejo primero no importa.

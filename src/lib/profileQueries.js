@@ -113,6 +113,20 @@ export function matchListQuery(sql, { ownerId, viewerId, isOwner, limit = null }
           WHEN m.team2_p2 = p.id THEN COALESCE(u2a.name, pc.name)
         END AS partner_name,
         CASE
+          WHEN m.team1_p1 = p.id THEN COALESCE(pb.user_id, pb.id)
+          WHEN m.team1_p2 = p.id THEN COALESCE(pa.user_id, pa.id)
+          WHEN m.team2_p1 = p.id THEN COALESCE(pd.user_id, pd.id)
+          WHEN m.team2_p2 = p.id THEN COALESCE(pc.user_id, pc.id)
+        END AS partner_key,
+        CASE
+          WHEN m.team1_p1 = p.id OR m.team1_p2 = p.id THEN COALESCE(pc.user_id, pc.id)
+          ELSE COALESCE(pa.user_id, pa.id)
+        END AS opp1_key,
+        CASE
+          WHEN m.team1_p1 = p.id OR m.team1_p2 = p.id THEN COALESCE(pd.user_id, pd.id)
+          ELSE COALESCE(pb.user_id, pb.id)
+        END AS opp2_key,
+        CASE
           WHEN m.team1_p1 = p.id OR m.team1_p2 = p.id THEN COALESCE(u2a.name, pc.name)
           ELSE COALESCE(u1a.name, pa.name)
         END AS opp1_name,
