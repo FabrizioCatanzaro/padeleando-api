@@ -1049,3 +1049,8 @@ ALTER TABLE IF EXISTS notifications ADD CONSTRAINT notifications_type_check
 
 -- Vista del torneo: hora real de inicio, para numerar los partidos en el orden en que se jugaron.
 ALTER TABLE matches ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ;
+
+
+-- Día y hora programados de un partido jugado: la fila del fixture se borra al guardar el resultado.
+ALTER TABLE matches ADD COLUMN IF NOT EXISTS scheduled_date DATE;
+ALTER TABLE matches ADD COLUMN IF NOT EXISTS scheduled_at   TIME;

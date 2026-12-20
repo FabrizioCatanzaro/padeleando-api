@@ -214,10 +214,12 @@ router.post('/:id/withdraw', requireAuth, requirePairManage, async (req, res, ne
       for (const w of walkovers) {
         await client.query(
           `INSERT INTO matches
-             (id, tournament_id, team1_p1, team1_p2, team2_p1, team2_p2, score1, score2, played_at, court, walkover)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, true)`,
+             (id, tournament_id, team1_p1, team1_p2, team2_p1, team2_p2, score1, score2, played_at, court, walkover, scheduled_date, scheduled_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, true,
+                   (SELECT scheduled_date FROM scheduled_matches WHERE id = $11),
+                   (SELECT scheduled_at FROM scheduled_matches WHERE id = $11))`,
           [uid(), pair.tournament_id, w.team1[0], w.team1[1], w.team2[0], w.team2[1],
-           w.score1, w.score2, today, w.court]
+           w.score1, w.score2, today, w.court, w.scheduled_id]
         );
         await client.query('DELETE FROM scheduled_matches WHERE id = $1', [w.scheduled_id]);
       }

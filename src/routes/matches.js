@@ -85,15 +85,20 @@ router.post('/', requireAuth, requireTournamentManage, async (req, res, next) =>
     const [match] = await sql`
       INSERT INTO matches
         (id, tournament_id, team1_p1, team1_p2, team2_p1, team2_p2,
-         score1, score2, played_at, duration_seconds, sets_format, sets, court, round, court_id, started_at)
+         score1, score2, played_at, duration_seconds, sets_format, sets, court, round, court_id, started_at,
+         scheduled_date, scheduled_at)
       VALUES
         (${uid()}, ${tournamentId},
          ${team1[0]}, ${team1[1]}, ${team2[0]}, ${team2[1]},
-         ${score1}, ${score2}, ${playedAt ?? today}, ${duration_seconds ?? fin.duration_seconds},
+         ${score1}, ${score2},
+         LEAST(${playedAt ?? today}::date, (SELECT sm.scheduled_date FROM scheduled_matches sm WHERE sm.id = ${scheduledId} AND sm.tournament_id = ${tournamentId})),
+         ${duration_seconds ?? fin.duration_seconds},
          ${sets_format ?? null}, ${setsJson}, ${court ?? null}, ${programado?.round ?? null},
          (SELECT cc.id FROM club_courts cc JOIN tournaments t ON t.club_id = cc.club_id
           WHERE cc.id = ${canchaId ?? null} AND t.id = ${tournamentId}),
-         ${fin.started_at})
+         ${fin.started_at},
+         (SELECT sm.scheduled_date FROM scheduled_matches sm WHERE sm.id = ${scheduledId} AND sm.tournament_id = ${tournamentId}),
+         (SELECT sm.scheduled_at FROM scheduled_matches sm WHERE sm.id = ${scheduledId} AND sm.tournament_id = ${tournamentId}))
       RETURNING *
     `;
 
