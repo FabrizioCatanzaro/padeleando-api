@@ -1077,3 +1077,4 @@ CREATE TABLE IF NOT EXISTS admin_actions (
   created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_admin_actions_target ON admin_actions(target_user_id, created_at DESC);
+ALTER TABLE club_requests ADD COLUMN IF NOT EXISTS rejection_reason TEXT;

@@ -110,7 +110,11 @@ router.get('/requests', requireAuth, requireAdmin, async (req, res, next) => {
     const rows = await sql`
       SELECT
         r.id, r.name, r.proposed_data, r.previous_data, r.status, r.created_at, r.reviewed_at,
-        r.created_club_id, r.club_id, cl.name AS club_name,
+        r.created_club_id, r.club_id, cl.name AS club_name, r.rejection_reason,
+        (SELECT json_build_object('id', c2.id, 'name', c2.name) FROM clubs c2
+         WHERE r.club_id IS NULL AND r.status = 'pending' AND c2.id IS DISTINCT FROM r.created_club_id
+           AND (c2.name ILIKE '%' || r.name || '%' OR r.name ILIKE '%' || c2.name || '%')
+         LIMIT 1) AS similar_club,
         CASE WHEN cl.id IS NOT NULL THEN jsonb_build_object(
           'name',             cl.name,
           'location_name',    cl.location_name,
@@ -118,7 +122,9 @@ router.get('/requests', requireAuth, requireAdmin, async (req, res, next) => {
           'contact_whatsapp', cl.contact_whatsapp,
           'courts',           cl.courts,
           'social_links',     cl.social_links,
-          'schedule',         cl.schedule
+          'schedule',         cl.schedule,
+          'lat',              cl.lat,
+          'lon',              cl.lon
         ) END AS current_data,
         u.id AS requester_id, u.name AS requester_name, u.username AS requester_username,
         u.avatar_url AS requester_avatar_url
@@ -183,7 +189,7 @@ router.post('/requests', requireAuth, async (req, res, next) => {
 
 // ── PATCH /api/clubs/requests/:id ────────────────────────────────────────────
 // Admin aprueba (crea el club precargado) o rechaza una solicitud.
-// Body: { action: 'approve' | 'reject' }
+// Body: { action: 'approve' | 'reject', rejection_reason? }
 router.patch('/requests/:id', requireAuth, requireAdmin, async (req, res, next) => {
   try {
     const sql    = getDb();
@@ -197,9 +203,10 @@ router.patch('/requests/:id', requireAuth, requireAdmin, async (req, res, next) 
       return res.status(400).json({ error: 'La solicitud ya fue procesada' });
 
     if (action === 'reject') {
+      const reason = String(req.body?.rejection_reason ?? '').trim().slice(0, 300) || null;
       const [updated] = await sql`
         UPDATE club_requests
-        SET status = 'rejected', reviewed_by = ${req.user.id}, reviewed_at = NOW()
+        SET status = 'rejected', reviewed_by = ${req.user.id}, reviewed_at = NOW(), rejection_reason = ${reason}
         WHERE id = ${request.id}
         RETURNING id, status
       `;
@@ -209,7 +216,7 @@ router.patch('/requests/:id', requireAuth, requireAdmin, async (req, res, next) 
         await sql`
           INSERT INTO notifications (id, user_id, type, actor_id, entity_id, body)
           VALUES (${uid()}, ${request.requested_by}, 'club_request', ${req.user.id}, ${request.id},
-                  ${`Tu solicitud para "${request.name}" fue rechazada`})
+                  ${`Tu solicitud para "${request.name}" fue rechazada${reason ? `. Motivo: ${reason}` : ''}`})
         `;
       } catch (notifyErr) {
         console.error('No se pudo notificar el rechazo de la solicitud de club:', notifyErr.message);
