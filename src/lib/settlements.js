@@ -105,19 +105,70 @@ export async function listSettlements(sql, ownerId) {
   };
 }
 
+/**
+ * Resumen financiero del organizador: estado de su cuenta con Padeleando y lo que movió cada torneo.
+ * `tournaments` trae lo cobrado por la app; la liquidación de cada uno se cruza por tournament_id.
+ */
+export function accountSummary({ settlements, credit }, tournaments) {
+  const pending = settlements.filter((s) => s.status === 'pending' && s.amount_due > 0);
+  const byTournament = new Map(settlements.map((s) => [s.tournament_id, s]));
+  const sum = (rows, k) => rows.reduce((acc, r) => acc + Number(r[k] ?? 0), 0);
+  const rows = tournaments.map((t) => {
+    const s = byTournament.get(t.id);
+    return {
+      id: t.id, name: t.name, group_id: t.group_id,
+      paid_count: Number(t.paid_count), collected: Number(t.collected), refunded: Number(t.refunded), fee: Number(t.fee),
+      // Sin liquidación todavía: la inscripción sigue abierta y la comisión se va sumando.
+      state: !s ? (Number(t.fee) > 0 ? 'accruing' : 'none') : s.status === 'paid' ? 'paid' : s.overdue ? 'overdue' : s.amount_due > 0 ? 'due' : 'paid',
+    };
+  });
+  return {
+    status: pending.some((s) => s.overdue) ? 'overdue' : pending.length ? 'due' : 'ok',
+    due: sum(pending, 'amount_due'),
+    next_due_at: pending.map((s) => s.due_at).sort((a, b) => new Date(a) - new Date(b))[0] ?? null,
+    accruing: sum(rows.filter((r) => r.state === 'accruing'), 'fee'),
+    collected: sum(rows, 'collected'),
+    refunded: sum(rows, 'refunded'),
+    fees_paid: sum(settlements.filter((s) => s.status === 'paid'), 'amount_due'),
+    credit,
+    tournaments: rows,
+    settlements,
+  };
+}
+
+export async function financialSummary(sql, ownerId) {
+  const [list, [owner], tournaments] = await Promise.all([
+    listSettlements(sql, ownerId),
+    sql.query('SELECT (mp_connected_at IS NOT NULL) AS connected FROM users WHERE id = $1', [ownerId]),
+    sql.query(`
+      SELECT t.id, t.name, t.group_id,
+             COUNT(*) FILTER (WHERE r.payment_status = 'approved')::int AS paid_count,
+             COALESCE(SUM(r.total_amount) FILTER (WHERE r.payment_status = 'approved'), 0)::numeric AS collected,
+             COALESCE(SUM(r.fee_amount) FILTER (WHERE r.payment_status = 'approved'), 0)::numeric AS fee,
+             COALESCE(SUM(r.total_amount) FILTER (WHERE r.payment_status = 'refunded'), 0)::numeric AS refunded
+      FROM tournament_registrations r
+      JOIN tournaments t ON t.id = r.tournament_id
+      JOIN groups g ON g.id = t.group_id
+      WHERE g.user_id = $1 AND r.payment_status IN ('approved', 'refunded')
+      GROUP BY t.id, t.name, t.group_id
+      ORDER BY MAX(r.created_at) DESC`, [ownerId]),
+  ]);
+  return { connected: !!owner?.connected, ...accountSummary(list, tournaments) };
+}
+
 /** null si puede; el motivo si tiene una liquidación vencida. */
 export async function settlementBlockError(sql, ownerId) {
   await ensureSettlements(sql, ownerId);
   const [row] = await sql.query(`
     SELECT 1 FROM commission_settlements
     WHERE owner_id = $1 AND status = 'pending' AND due_at <= NOW() AND amount > credit_applied LIMIT 1`, [ownerId]);
-  return row ? 'Hay comisiones vencidas sin pagar. Pagalas en Torneos › Organizar para crear torneos o cobrar por la app.' : null;
+  return row ? 'Hay comisiones vencidas sin pagar. Pagalas en Torneos › Cobros para crear torneos o cobrar por la app.' : null;
 }
 
 const platformMp = () => new MercadoPagoConfig({ accessToken: process.env.MP_ACCESS_TOKEN });
 
 export function settlementPreferenceBody({ id, amount, tournamentName, apiUrl, frontendUrl }) {
-  const back = `${frontendUrl}/torneos/organizar`;
+  const back = `${frontendUrl}/torneos/cobros`;
   return {
     items: [{ id, title: `Comisiones Padeleando · ${tournamentName}`.slice(0, 250), quantity: 1, unit_price: amount, currency_id: 'ARS' }],
     external_reference: settlementRef(id),

@@ -1,9 +1,10 @@
 import { Router } from 'express';
 import { getDb } from '../db.js';
 import { requireAuth } from '../middleware/auth.js';
-import { connectState, authorizeUrl } from '../lib/mpAccount.js';
+import { connectState, authorizeUrl, mpAccountInfo, userMpToken } from '../lib/mpAccount.js';
+import { releasePendingLinks } from '../lib/registrationPayment.js';
 import {
-  listSettlements, ensureSettlements, amountDue, createSettlementCheckout, fetchPlatformPayment, settlementRef,
+  listSettlements, financialSummary, ensureSettlements, amountDue, createSettlementCheckout, fetchPlatformPayment, settlementRef,
 } from '../lib/settlements.js';
 
 const router = Router();
@@ -11,20 +12,34 @@ const router = Router();
 // GET /api/payments/mp: estado de la cuenta de Mercado Pago del organizador.
 router.get('/mp', requireAuth, async (req, res, next) => {
   try {
-    const [u] = await getDb()`SELECT mp_connected_at FROM users WHERE id = ${req.user.id}`;
-    res.json({ connected: !!u?.mp_connected_at, connected_at: u?.mp_connected_at ?? null });
+    const sql = getDb();
+    const [[u], token] = await Promise.all([
+      sql`SELECT mp_connected_at,
+                 (SELECT COUNT(*)::int FROM tournament_registrations r
+                  JOIN tournaments t ON t.id = r.tournament_id JOIN groups g ON g.id = t.group_id
+                  WHERE g.user_id = users.id AND t.status <> 'finished' AND r.payment_status = 'approved') AS paid_active
+          FROM users WHERE id = ${req.user.id}`,
+      userMpToken(sql, req.user.id),
+    ]);
+    res.json({
+      connected: !!u?.mp_connected_at, connected_at: u?.mp_connected_at ?? null,
+      account: token ? await mpAccountInfo(token) : null,
+      // Pagos que todavía podrían reintegrarse: salen de la cuenta que los cobró.
+      paid_active: u?.paid_active ?? 0,
+    });
   } catch (err) { next(err); }
 });
 
-// GET /api/payments/mp/connect: URL de autorización. El callback es el de clubes (redirect_uri registrada).
+// GET /api/payments/mp/connect?back=: URL de autorización. El callback es el de clubes (redirect_uri registrada).
 router.get('/mp/connect', requireAuth, (req, res) => {
-  res.json({ authorize_url: authorizeUrl(connectState(req.user.id)) });
+  res.json({ authorize_url: authorizeUrl(connectState(req.user.id, req.query.back)) });
 });
 
 // DELETE /api/payments/mp/connect: desvincula y apaga el cobro online de sus torneos sin terminar.
 router.delete('/mp/connect', requireAuth, async (req, res, next) => {
   try {
     const sql = getDb();
+    await releasePendingLinks(sql, req.user.id);
     await Promise.all([
       sql`UPDATE users SET mp_user_id = NULL, mp_access_token = NULL, mp_refresh_token = NULL,
                            mp_public_key = NULL, mp_connected_at = NULL
@@ -40,6 +55,12 @@ router.delete('/mp/connect', requireAuth, async (req, res, next) => {
 // GET /api/payments/settlements: liquidaciones de comisiones del organizador y su saldo a favor.
 router.get('/settlements', requireAuth, async (req, res, next) => {
   try { res.json(await listSettlements(getDb(), req.user.id)); }
+  catch (err) { next(err); }
+});
+
+// GET /api/payments/summary: resumen financiero del organizador (Torneos › Cobros).
+router.get('/summary', requireAuth, async (req, res, next) => {
+  try { res.json(await financialSummary(getDb(), req.user.id)); }
   catch (err) { next(err); }
 });
 
