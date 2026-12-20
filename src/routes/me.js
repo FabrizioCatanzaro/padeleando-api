@@ -116,7 +116,12 @@ router.get('/summary', requireAuth, async (req, res, next) => {
            WHERE t.status <> 'finished' AND jsonb_typeof(t.live_match) = 'array'
              AND (g.user_id = ${me}
                OR EXISTS (SELECT 1 FROM group_collaborators gc WHERE gc.group_id = g.id AND gc.user_id = ${me}))
-          ) AS live
+          ) AS live,
+          (SELECT COALESCE(json_agg(g.id), '[]'::json)
+           FROM groups g
+           WHERE g.user_id = ${me}
+             OR EXISTS (SELECT 1 FROM group_collaborators gc WHERE gc.group_id = g.id AND gc.user_id = ${me})
+          ) AS managed_groups
       `,
     ]);
 
@@ -130,6 +135,7 @@ router.get('/summary', requireAuth, async (req, res, next) => {
       pending: { friendlies: counts.friendlies, registrations: counts.registrations },
       tournaments_active: counts.tournaments_active,
       live: counts.live,
+      managed_groups: counts.managed_groups,
     });
   } catch (err) { next(err); }
 });
