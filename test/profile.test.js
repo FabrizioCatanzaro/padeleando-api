@@ -4,6 +4,7 @@ import {
   parseNamePart, splitLegacyName, parseHandle, parseWebsite, parseWhatsapp, parseDocument,
   parseBirthDate, ageFrom, parseAddress, parseEmergencyContacts, parseProfileUpdate,
   usernameChangeStatus, publicProfileFields, profileContacts, googleNames, ProfileError,
+  missingProfileFields, PROFILE_CHECKLIST,
 } from '../src/lib/profile.js';
 
 const NOW = new Date('2026-11-26T12:00:00Z');
@@ -148,4 +149,14 @@ test('Google: given_name y family_name, o el nombre partido', () => {
   assert.deepEqual(googleNames({ given_name: 'Fabrizio', family_name: 'Catanzaro', name: 'x' }), { first_name: 'Fabrizio', last_name: 'Catanzaro' });
   assert.deepEqual(googleNames({ name: 'Ana María Paz' }), { first_name: 'Ana', last_name: 'María Paz' });
   assert.deepEqual(googleNames({}), { first_name: 'Jugador', last_name: '' });
+});
+
+test('perfil incompleto: lista lo que falta en el orden del formulario', () => {
+  assert.deepEqual(missingProfileFields({}), PROFILE_CHECKLIST);
+  const completo = {
+    nationality: 'AR', birth_date: '1990-01-01', gender: 'masculino', doc_type: 'dni', doc_number: '12345678',
+    whatsapp: '5491122334455', hand: 'diestro', side: 'drive', emergency_contacts: [{ name: 'Ana', phone: '1' }],
+  };
+  assert.deepEqual(missingProfileFields(completo), []);
+  assert.deepEqual(missingProfileFields({ ...completo, doc_number: null, emergency_contacts: [], side: '  ' }), ['document', 'side', 'emergency']);
 });

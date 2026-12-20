@@ -8,6 +8,7 @@ import { arNow } from '../lib/friendlies.js';
 import { FREE_MAX_GROUPS, FREE_TOURNAMENTS_PER_MONTH, FREE_COPAS_PER_MONTH } from '../lib/plan.js';
 import { ORGANIZER_PLANS } from '../lib/planCatalog.js';
 import { normalizeLive } from '../lib/live.js';
+import { missingProfileFields, PROFILE_CHECKLIST } from '../lib/profile.js';
 
 const router = Router();
 
@@ -121,7 +122,11 @@ router.get('/summary', requireAuth, async (req, res, next) => {
            FROM groups g
            WHERE g.user_id = ${me}
              OR EXISTS (SELECT 1 FROM group_collaborators gc WHERE gc.group_id = g.id AND gc.user_id = ${me})
-          ) AS managed_groups
+          ) AS managed_groups,
+          (SELECT row_to_json(x) FROM (
+             SELECT nationality, birth_date, gender, doc_type, doc_number, whatsapp, hand, side, emergency_contacts
+             FROM users WHERE id = ${me}) x
+          ) AS perfil
       `,
     ]);
 
@@ -136,6 +141,7 @@ router.get('/summary', requireAuth, async (req, res, next) => {
       tournaments_active: counts.tournaments_active,
       live: counts.live,
       managed_groups: counts.managed_groups,
+      profile: { missing: missingProfileFields(counts.perfil ?? {}), total: PROFILE_CHECKLIST.length },
     });
   } catch (err) { next(err); }
 });

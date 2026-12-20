@@ -262,3 +262,23 @@ export function profileContacts(owner) {
   if (ig) out.push({ type: 'instagram', value: `@${ig}`, from_profile: true });
   return out;
 }
+
+/** Datos que pide el aviso de Inicio, en el orden de /perfil/editar. */
+export const PROFILE_CHECKLIST = ['nationality', 'birth_date', 'gender', 'document', 'whatsapp', 'hand', 'side', 'emergency'];
+
+const filled = (v) => v != null && String(v).trim() !== '';
+
+/** Claves de PROFILE_CHECKLIST que el usuario todavía no cargó. */
+export function missingProfileFields(row = {}) {
+  const has = {
+    nationality: filled(row.nationality),
+    birth_date: filled(row.birth_date),
+    gender: filled(row.gender),
+    document: filled(row.doc_type) && filled(row.doc_number),
+    whatsapp: filled(row.whatsapp),
+    hand: filled(row.hand),
+    side: filled(row.side),
+    emergency: Array.isArray(row.emergency_contacts) && row.emergency_contacts.length > 0,
+  };
+  return PROFILE_CHECKLIST.filter((k) => !has[k]);
+}
