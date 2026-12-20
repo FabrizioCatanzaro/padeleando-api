@@ -17,7 +17,8 @@ import { activityFrom, buildActivity } from '../lib/clubActivity.js';
 import { championCard } from '../lib/homeChampions.js';
 import { listOpenFriendlies } from './friendlies.js';
 import { CLUB_PLAN_ENABLED, plansWith } from '../lib/planCatalog.js';
-import { saveUserMp, exchangeCode } from '../lib/mpAccount.js';
+import { saveUserMp, exchangeCode, backWithResult } from '../lib/mpAccount.js';
+import { releasePendingLinks } from '../lib/registrationPayment.js';
 
 const router = Router();
 
@@ -1198,17 +1199,25 @@ router.get('/mercadopago/callback', async (req, res) => {
   const fail = (clubId) => res.redirect(`${process.env.FRONTEND_URL}/club/${clubId ?? ''}?mp=error`);
   try {
     const { code, state } = req.query;
-    let clubId, userId;
+    let clubId, userId, backPath;
     try {
-      ({ clubId, userId } = jwt.verify(state, MP_STATE_SECRET));
+      ({ clubId, userId, back: backPath } = jwt.verify(state, MP_STATE_SECRET));
     } catch {
       return fail(null);
     }
     // La misma redirect_uri sirve al organizador que vincula su cuenta para cobrar inscripciones.
     if (userId) {
-      const back = (r) => res.redirect(`${process.env.FRONTEND_URL}/torneos/organizar?mp=${r}`);
+      const back = (r) => res.redirect(`${process.env.FRONTEND_URL}${backWithResult(backPath, r)}`);
       if (!code) return back('error');
-      try { await saveUserMp(getDb(), userId, await exchangeCode(code)); return back('connected'); }
+      try {
+        const sql = getDb();
+        const [data, [prev]] = await Promise.all([
+          exchangeCode(code), sql`SELECT mp_user_id FROM users WHERE id = ${userId}`,
+        ]);
+        if (prev?.mp_user_id && prev.mp_user_id !== String(data.user_id)) await releasePendingLinks(sql, userId);
+        await saveUserMp(sql, userId, data);
+        return back('connected');
+      }
       catch (e) { console.error('Error al vincular Mercado Pago del organizador:', e.message); return back('error'); }
     }
     if (!code) return fail(clubId);
