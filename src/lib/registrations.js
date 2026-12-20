@@ -1,6 +1,6 @@
 // Reglas puras de la inscripción a torneos. Las rutas (routes/registrations.js)
 // leen la base, llaman acá y escriben. Tests: test/registrations.test.js.
-import { quote } from './commission.js';
+import { quote, depositQuote } from './commission.js';
 
 /** Estados que ocupan al usuario: no puede tener otra inscripción en el torneo. */
 export const ACTIVE_STATUSES = ['awaiting_payment', 'pending', 'approved', 'waitlist'];
@@ -95,18 +95,54 @@ export function availability(capPlayers, used) {
 
 /** La inscripción sin los números del cupo, con su disponibilidad y lo que paga cada uno online. */
 export function publicSignup(signup, { format, used, organizerPlan = false, waived = false }) {
-  const { capacity, capacity_unit, ...rest } = signup;
+  const { capacity, capacity_unit, deposit, ...rest } = signup;
   const cap = capacityInPlayers({ capacity, unit: capacity_unit, format });
   const out = { ...rest, availability: availability(cap, used) };
   if (signup.online && signup.price > 0) {
+    // Sólo el total: al jugador se le muestra un precio final, sin desglose (Fabri 2026-12-20).
     const q = (kind) => {
-      const { total, fee } = quote({ price: signup.price, unit: signup.unit, kind, payer: signup.fee_payer, organizerPlan, waived });
-      return { total, fee: signup.fee_payer === 'player' ? fee : 0 };
+      const data = { price: signup.price, unit: signup.unit, kind, payer: signup.fee_payer, organizerPlan, waived };
+      const { total, base } = quote(data);
+      const sena = depositQuote({ ...data, deposit });
+      return {
+        total,
+        ...(sena && { deposit: { total: sena.total, balance: sena.balance } }),
+        ...(signup.pay_later && { club: base }),
+      };
     };
     out.online_quote = { solo: q('solo'), pair: q('pair') };
   }
   return out;
 }
+
+/** Formas de pagar una inscripción con cobro por la app. */
+export const PAY_OPTIONS = ['full', 'deposit', 'club'];
+
+/**
+ * Cómo arranca una inscripción según lo que eligió el jugador. En el club no paga nada ahora: va a lista de espera.
+ * @returns {{ status, payment_status, price, fee, total, balance, payAtClub, refundable }}
+ * @throws {Error} con el mensaje para el usuario
+ */
+export function paymentPlan(signup, { pay = 'full', kind, organizerPlan = false }) {
+  if (!PAY_OPTIONS.includes(pay)) throw new Error('pay debe ser "full", "deposit" o "club"');
+  const data = { price: Number(signup.price), unit: signup.unit, kind, payer: signup.fee_payer, organizerPlan };
+  if (pay === 'club') {
+    if (!signup.pay_later) throw new Error('Este torneo no acepta pagar en el club');
+    return { status: 'waitlist', payment_status: null, price: quote(data).base, fee: null, total: null, balance: null, payAtClub: true, refundable: true };
+  }
+  const online = { status: 'awaiting_payment', payment_status: 'pending', payAtClub: false };
+  if (pay === 'deposit') {
+    const s = depositQuote({ ...data, deposit: signup.deposit });
+    if (!s) throw new Error('Este torneo no acepta seña');
+    return { ...online, price: s.base, fee: s.fee, total: s.total, balance: s.balance, refundable: signup.deposit_refundable !== false };
+  }
+  const q = quote(data);
+  return { ...online, price: q.base, fee: q.fee, total: q.total, balance: null, refundable: true };
+}
+
+/** ¿Se queda la seña quien organiza cuando cancela el jugador? En lista de espera por falta de cupo se devuelve siempre. */
+export const keepsDeposit = (r) =>
+  Number(r.balance_amount) > 0 && r.deposit_refundable === false && r.status !== 'waitlist';
 
 /**
  * ¿Empezó el torneo? Con un partido cargado o en juego, con el cuadro armado,
@@ -139,7 +175,13 @@ export async function countUsedPlayers(sql, tournamentId) {
 export async function viewerSeed(sql, tournamentId, userId) {
   const [row] = await sql.query(`
     SELECT
-      (SELECT json_build_object('status', r.status, 'kind', r.kind, 'p2_name', r.p2_name, 'p2_user_name', u2.name)
+      (SELECT json_build_object('id', r.id, 'status', r.status, 'kind', r.kind, 'p1_user_id', r.p1_user_id, 'p2_user_id', r.p2_user_id,
+                                'p2_name', r.p2_name, 'p2_user_name', u2.name, 'reject_reason', r.reject_reason,
+                                'payment_status', r.payment_status, 'total_amount', r.total_amount, 'payment_expires_at', r.payment_expires_at,
+                                'paid', r.paid, 'price_amount', r.price_amount, 'balance_amount', r.balance_amount,
+                                'deposit_refundable', r.deposit_refundable, 'pay_at_club', r.pay_at_club,
+                                'availability', r.availability, 'p2_availability', r.p2_availability, 'p1_whatsapp', r.p1_whatsapp,
+                                'p1_whatsapp_visible', r.p1_whatsapp_visible, 'p2_phone', r.p2_phone, 'p2_whatsapp_visible', r.p2_whatsapp_visible)
        FROM tournament_registrations r LEFT JOIN users u2 ON u2.id = r.p2_user_id
        WHERE r.tournament_id = $1 AND (r.p1_user_id = $2 OR r.p2_user_id = $2)
        ORDER BY r.created_at DESC LIMIT 1) AS registration,

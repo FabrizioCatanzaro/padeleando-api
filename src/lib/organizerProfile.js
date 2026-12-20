@@ -5,6 +5,8 @@
 import { countBracketPlayed } from './profileStats.js';
 import { comparePairRows } from './tournamentLogic.js';
 import { resolveSignup } from './signup.js';
+import { playerPrice } from './commission.js';
+import { ORGANIZER_PLANS } from './planCatalog.js';
 import { availability, capacityInPlayers } from './registrations.js';
 
 /** Días sin actividad para dar por abandonado un torneo que nunca se finalizó. */
@@ -36,6 +38,8 @@ export function organizerQueries(sql, ownerId) {
              g.name AS group_name, g.is_public, mine.role,
              t.club_id, c.name AS club_name, c.photo_url AS club_photo_url,
              t.signup_open, COALESCE(t.signup_closes_at, g.signup_closes_at) AS signup_closes_at, t.signup_price, t.signup_price_unit,
+             (t.signup_online AND ow.mp_connected_at IS NOT NULL) AS signup_online, t.signup_fee_payer,
+             EXISTS (SELECT 1 FROM subscriptions s WHERE s.user_id = g.user_id AND s.status = 'active' AND s.plan = ANY(${ORGANIZER_PLANS})) AS owner_organizer,
              t.signup_capacity, t.signup_capacity_unit,
              g.signup_open AS group_signup_open, g.signup_price AS group_signup_price,
              g.signup_price_unit AS group_signup_price_unit,
@@ -50,6 +54,7 @@ export function organizerQueries(sql, ownerId) {
       FROM mine
       JOIN groups g      ON g.id = mine.id
       JOIN tournaments t ON t.group_id = g.id
+      JOIN users ow      ON ow.id = g.user_id
       LEFT JOIN clubs c  ON c.id = t.club_id
       LEFT JOIN LATERAL (
         SELECT COUNT(*) FILTER (WHERE m.score1 <> m.score2 AND NOT m.walkover)::int AS match_count,
@@ -181,7 +186,8 @@ function signupOf(t, now) {
   const cap = capacityInPlayers({ capacity: s.capacity, unit: s.capacity_unit, format: t.format });
   // Como en la inscripción: el cupo nunca se publica en números.
   return {
-    price: s.price, unit: s.unit,
+    price: playerPrice({ price: s.price, unit: s.unit, online: t.signup_online, payer: t.signup_fee_payer, organizerPlan: t.owner_organizer }),
+    unit: s.unit,
     closes_at: t.signup_closes_at ?? null,
     availability: availability(cap, t.used_players ?? 0),
   };

@@ -5,6 +5,8 @@ import { parseLevel } from './category.js';
 import { profileContacts } from './profile.js';
 import { FEE_PAYERS } from './commission.js';
 
+const DEPOSIT_TYPES = ['amount', 'percent'];
+
 export const CONTACT_TYPES = ['whatsapp', 'phone', 'email', 'instagram'];
 
 const MAX_CONTACTS = 4;
@@ -112,6 +114,21 @@ export function parseSignupFields(body) {
     if (!FEE_PAYERS.includes(body.signup_fee_payer)) throw new SignupError('signup_fee_payer debe ser "player" u "organizer"');
     out.signup_fee_payer = body.signup_fee_payer;
   }
+  if ('signup_deposit_type' in body) {
+    const type = body.signup_deposit_type || null;
+    if (type && !DEPOSIT_TYPES.includes(type)) throw new SignupError('signup_deposit_type debe ser "amount", "percent" o null');
+    const value = type ? Number(body.signup_deposit_value) : null;
+    if (type && !(Number.isInteger(value) && value > 0)) throw new SignupError('La seña debe ser un número entero mayor a 0');
+    if (type === 'percent' && value > 99) throw new SignupError('La seña debe ser entre 1 y 99 % del precio');
+    if (type === 'amount' && value > MAX_PRICE) throw new SignupError('La seña es demasiado alta');
+    out.signup_deposit_type = type;
+    out.signup_deposit_value = value;
+  }
+  for (const key of ['signup_deposit_refundable', 'signup_pay_later']) {
+    if (!(key in body)) continue;
+    if (typeof body[key] !== 'boolean') throw new SignupError(`${key} debe ser booleano`);
+    out[key] = body[key];
+  }
   if ('signup_payment_note' in body) {
     const v = body.signup_payment_note;
     if (v !== null && typeof v !== 'string') throw new SignupError('Los otros medios de pago deben ser texto');
@@ -157,6 +174,9 @@ export function resolveSignup(tournament, group, ownerProfile = null) {
     online:        tournament?.signup_online === true,
     fee_payer:     tournament?.signup_fee_payer ?? 'player',
     payment_note:  tournament?.signup_payment_note ?? null,
+    deposit:            tournament?.signup_deposit_type ? { type: tournament.signup_deposit_type, value: tournament.signup_deposit_value } : null,
+    deposit_refundable: tournament?.signup_deposit_refundable !== false,
+    pay_later:          tournament?.signup_pay_later === true,
   };
 }
 
