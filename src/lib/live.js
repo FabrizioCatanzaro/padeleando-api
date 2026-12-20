@@ -1,6 +1,7 @@
 import { uid } from '../uid.js';
 
-export const MAX_GAMES = 20;
+// Un set de padel termina 7-5 o 7-6: nadie pasa de 7.
+export const MAX_GAMES = 7;
 const MAX_LABEL = 120;
 
 const isInt = (v) => Number.isInteger(v);

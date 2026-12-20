@@ -69,6 +69,25 @@ test('applyLiveOp game: suma y resta en el set actual, sin bajar de cero ni pasa
   assert.ok(applyLiveOp(entry, { type: 'game', team: 1, delta: 2 }, NOW).error);
 });
 
+test('nadie pasa de 7 games: ni sumando, ni cargando el set, ni en una entrada vieja', () => {
+  const { entry } = start();
+  assert.equal(MAX_GAMES, 7);
+  const siete = { ...entry, sets: [{ s1: 7, s2: 5 }] };
+  assert.deepEqual(applyLiveOp(siete, { type: 'game', team: 1, delta: 1 }, NOW).entry.sets, [{ s1: 7, s2: 5 }]);
+  assert.ok(applyLiveOp(entry, { type: 'set', index: 0, s1: 8, s2: 6 }, NOW).error);
+  assert.deepEqual(normalizeEntry({ ...entry, sets: [{ s1: 9, s2: 3 }] }).sets, [{ s1: 7, s2: 3 }]);
+});
+
+test('applyLiveOps: un cruce del cuadro pasa a 3 sets sin perder los games', () => {
+  const { entry } = start({ source: 'bracket', bracketMatchId: 'sf1', phase: 'semis' });
+  const r = applyLiveOps(entry, [
+    { type: 'game', team: 1, delta: 1 }, { type: 'format', setsFormat: 3 },
+    { type: 'set', index: 0, s1: 6, s2: 4 }, { type: 'next_set' }, { type: 'game', team: 2, delta: 1 },
+  ], NOW);
+  assert.equal(r.entry.setsFormat, 3);
+  assert.deepEqual(r.entry.sets, [{ s1: 6, s2: 4 }, { s1: 0, s2: 1 }]);
+});
+
 test('applyLiveOp: a 3 sets se pasa al siguiente solo con ganador', () => {
   const { entry } = start({ setsFormat: 3 });
   assert.ok(applyLiveOp(entry, { type: 'next_set' }, NOW).error);
