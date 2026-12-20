@@ -1058,3 +1058,22 @@ ALTER TABLE matches ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ;
 -- Día y hora programados de un partido jugado: la fila del fixture se borra al guardar el resultado.
 ALTER TABLE matches ADD COLUMN IF NOT EXISTS scheduled_date DATE;
 ALTER TABLE matches ADD COLUMN IF NOT EXISTS scheduled_at   TIME;
+
+
+-- Panel de admin: última actividad, envíos por segmento con su lectura y registro de acciones.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ;
+ALTER TABLE notifications ADD COLUMN IF NOT EXISTS broadcast_id TEXT;
+CREATE INDEX IF NOT EXISTS idx_notifications_broadcast ON notifications(broadcast_id) WHERE broadcast_id IS NOT NULL;
+ALTER TABLE IF EXISTS admin_broadcasts ADD COLUMN IF NOT EXISTS segment JSONB;
+ALTER TABLE IF EXISTS admin_broadcasts DROP CONSTRAINT IF EXISTS admin_broadcasts_target_check;
+ALTER TABLE IF EXISTS admin_broadcasts ADD CONSTRAINT admin_broadcasts_target_check
+  CHECK (target IN ('all', 'free', 'premium', 'user', 'plan', 'role'));
+CREATE TABLE IF NOT EXISTS admin_actions (
+  id             TEXT PRIMARY KEY,
+  admin_id       TEXT REFERENCES users(id) ON DELETE SET NULL,
+  target_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  action         TEXT NOT NULL,
+  detail         JSONB,
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_admin_actions_target ON admin_actions(target_user_id, created_at DESC);

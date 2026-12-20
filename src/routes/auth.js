@@ -99,6 +99,7 @@ async function saveRefreshToken(sql, userId, rawToken) {
   const hash      = crypto.createHash('sha256').update(rawToken).digest('hex');
   const expiresAt = new Date(Date.now() + 3 * 60 * 60 * 1000);
   await sql`
+    WITH seen AS (UPDATE users SET last_seen_at = NOW() WHERE id = ${userId})
     INSERT INTO refresh_tokens (id, user_id, token_hash, expires_at)
     VALUES (${uid()}, ${userId}, ${hash}, ${expiresAt})
   `;
@@ -615,7 +616,7 @@ router.get('/me', async (req, res, next) => {
     const { id } = jwt.verify(token, SECRET);
     const sql = getDb();
     const [[user], subscription, ownedClubs] = await Promise.all([
-      sql`SELECT * FROM users WHERE id = ${id}`,
+      sql`UPDATE users SET last_seen_at = NOW() WHERE id = ${id} RETURNING *`,
       getActiveSubscription(sql, id),
       getOwnedClubs(sql, id),
     ]);

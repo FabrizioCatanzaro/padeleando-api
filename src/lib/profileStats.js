@@ -530,3 +530,12 @@ export function peopleStats(matches = [], { limit = 6 } = {}) {
     rounds: ROUND_ORDER.filter((r) => rounds[r]).map((r) => ({ round: r, ...rounds[r] })),
   };
 }
+
+// Suma las tres filas de playedRowsQueries: tabla de partidos, cuadros y amistosos.
+export function sumPlayed(userId, base, bracketRows, friendly) {
+  const bracket = bracketStatsByUser(bracketRows).get(String(userId)) ?? { partidos: 0, victorias: 0 };
+  return {
+    partidos: base.partidos + bracket.partidos + friendly.partidos,
+    victorias: base.victorias + bracket.victorias + friendly.victorias,
+  };
+}
