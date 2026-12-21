@@ -20,6 +20,7 @@ import { CLUB_PLAN_ENABLED, plansWith } from '../lib/planCatalog.js';
 import { saveUserMp, exchangeCode, backWithResult } from '../lib/mpAccount.js';
 import { releasePendingLinks } from '../lib/registrationPayment.js';
 import { parseClubLocation, parseLocationFilter, hasLocation } from '../lib/clubLocation.js';
+import { bookingPrice, isDark, parseBands, parseLightFee, parseNoLightFrom } from '../lib/bookingPrice.js';
 import { sendClubDecisionMail } from '../lib/clubRequestMail.js';
 import { requestBody, parseOwnerClaim, claimPhotos, SIMILAR_CLUB_METERS, RELATIONSHIP_LABEL } from '../lib/clubRequest.js';
 
@@ -521,13 +522,13 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
     // ve también las deshabilitadas temporalmente, para poder reactivarlas).
     // Filtrar por gestión exacta requiere saber owner_id, que recién se sabe
     // con `club` resuelto -- se filtra en JS un poco más abajo.
-    const [[club], [agg], brackets, courtsList, [pendingBookings], photos, [follows]] = await Promise.all([
+    const [[club], [agg], brackets, courtsList, [pendingBookings], photos, [follows], priceBands] = await Promise.all([
       sql`
         SELECT c.id, c.name, c.photo_url, c.header_url, c.social_links,
         c.contact_phone, c.contact_whatsapp,
         c.location_name, c.lat, c.lon, c.courts, c.slot_minutes, c.schedule, c.created_at,
         c.amenities, c.amenities_other, c.contact_email,
-        c.province_id, c.province, c.department, c.locality,
+        c.province_id, c.province, c.department, c.locality, c.light_fee,
         (c.owner_id IS NOT NULL)          AS has_owner,
         COALESCE(c.owner_id = ${viewerId}, false) AS is_owner,
         c.owner_visible,
@@ -575,7 +576,7 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
       `,
       // Trae TODAS las canchas acá (activas e inactivas): se filtran abajo.
       sql`
-        SELECT id, name, floor_type, wall_type, covered, lit, external_play, price_30, price_60, floor_color, description, active, sort_order
+        SELECT id, name, floor_type, wall_type, covered, lit, external_play, price_30, price_60, floor_color, description, no_light_from, active, sort_order
         FROM club_courts WHERE club_id = ${req.params.id}
         ORDER BY sort_order ASC, created_at ASC
       `,
@@ -586,6 +587,7 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
         SELECT COUNT(*)::int AS n, COALESCE(bool_or(user_id = ${viewerId}), false) AS mine
         FROM club_follows WHERE club_id = ${req.params.id}
       `,
+      bandsQuery(sql, req.params.id),
     ]);
 
     if (!club) return res.status(404).json({ error: 'Club no encontrado' });
@@ -604,6 +606,7 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
       followers_count: follows?.n ?? 0,
       is_following: !!follows?.mine,
       courts_list,
+      price_bands: priceBands,
       can_manage_bookings: canManageBookings,
       pending_bookings_count: canManageBookings ? (pendingBookings?.n ?? 0) : undefined,
       stats: {
@@ -1140,20 +1143,44 @@ function courtFields(body = {}) {
   const price_60 = parsePrice(body.price_60);
   const extras = parseCourtExtras(body);
   if (extras.error) return { error: extras.error };
-  return { floor_type, wall_type, covered, lit, external_play, price_30, price_60, ...extras.fields };
+  const dark = parseNoLightFrom(body.no_light_from);
+  if (dark.error) return { error: dark.error };
+  const no_light_from = lit === true ? null : dark.value;
+  return { floor_type, wall_type, covered, lit, external_play, price_30, price_60, no_light_from, ...extras.fields };
 }
 
-// Total de turnos seguidos: bloques de 60 más un 30 suelto; si falta un precio se estima del otro
-function computeTotalPrice(price30, price60, slotCount) {
-  const p30 = price30 != null ? Number(price30) : null;
-  const p60 = price60 != null ? Number(price60) : null;
-  if (p30 == null && p60 == null) return null;
-  const unit30 = p30 ?? p60 / 2;
-  const unit60 = p60 ?? p30 * 2;
-  const blocks60 = Math.floor(slotCount / 2);
-  const extra30  = slotCount % 2;
-  return blocks60 * unit60 + extra30 * unit30;
+const bandsQuery = (sql, clubId) => sql`
+  SELECT id, days, to_char(start_time, 'HH24:MI') AS start_time, to_char(end_time, 'HH24:MI') AS end_time,
+         court_ids, price_30, price_60, with_light, sort_order
+  FROM club_price_bands WHERE club_id = ${clubId} ORDER BY sort_order, created_at
+`;
+
+// Precio de un grupo de turnos con las franjas del club; null si la cancha no tiene precio
+function groupPrice(court, bands, items) {
+  const { total } = bookingPrice(court, bands, items);
+  return { totalPrice: total, price: total != null ? Math.round((total / items.length) * 100) / 100 : null };
 }
+
+// PUT /api/clubs/:id/pricing: reemplaza las franjas en el orden recibido y el adicional de luz
+router.put('/:id/pricing', requireAuth, requireClubManage, async (req, res, next) => {
+  try {
+    const sql = getDb();
+    const courts = await sql`SELECT id FROM club_courts WHERE club_id = ${req.params.id}`;
+    const { bands, error } = parseBands(req.body?.bands, courts.map((c) => c.id));
+    if (error) return res.status(400).json({ error });
+    const light = parseLightFee(req.body?.light_fee);
+    if (light.error) return res.status(400).json({ error: light.error });
+    const rows = bands.map((b) => ({ ...b, id: uid() }));
+    const [, [club]] = await Promise.all([sql`
+      WITH del AS (DELETE FROM club_price_bands WHERE club_id = ${req.params.id})
+      INSERT INTO club_price_bands (id, club_id, days, start_time, end_time, court_ids, price_30, price_60, with_light, sort_order)
+      SELECT x.id, ${req.params.id}, x.days, x.start_time, x.end_time, x.court_ids, x.price_30, x.price_60, x.with_light, x.sort_order
+      FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb)
+        AS x(id text, days smallint[], start_time time, end_time time, court_ids text[], price_30 numeric, price_60 numeric, with_light boolean, sort_order int)
+    `, sql`UPDATE clubs SET light_fee = ${light.value} WHERE id = ${req.params.id} RETURNING light_fee`]);
+    res.json({ price_bands: await bandsQuery(sql, req.params.id), light_fee: club.light_fee });
+  } catch (err) { next(err); }
+});
 
 // Con canchas reales cargadas, clubs.courts refleja las activas
 async function syncLegacyCourtsCount(sql, clubId) {
@@ -1173,7 +1200,7 @@ router.get('/:id/courts', optionalAuth, async (req, res, next) => {
     if (!club) return res.status(404).json({ error: 'Club no encontrado' });
     const isManager = req.user?.role === 'admin' || (!!req.user && req.user.id === club.owner_id);
     const courts = await sql`
-      SELECT id, name, floor_type, wall_type, covered, lit, external_play, price_30, price_60, floor_color, description, active, sort_order
+      SELECT id, name, floor_type, wall_type, covered, lit, external_play, price_30, price_60, floor_color, description, no_light_from, active, sort_order
       FROM club_courts
       WHERE club_id = ${req.params.id} AND (${isManager}::boolean OR active = true)
       ORDER BY sort_order ASC, created_at ASC
@@ -1196,9 +1223,9 @@ router.post('/:id/courts', requireAuth, requireClubManage, async (req, res, next
       SELECT COALESCE(MAX(sort_order), -1) + 1 AS next_order FROM club_courts WHERE club_id = ${req.params.id}
     `;
     const [court] = await sql`
-      INSERT INTO club_courts (id, club_id, name, floor_type, wall_type, covered, lit, external_play, price_30, price_60, floor_color, description, sort_order)
-      VALUES (${uid()}, ${req.params.id}, ${name}, ${c.floor_type}, ${c.wall_type}, ${c.covered}, ${c.lit}, ${c.external_play}, ${c.price_30}, ${c.price_60}, ${c.floor_color}, ${c.description}, ${next_order})
-      RETURNING id, name, floor_type, wall_type, covered, lit, external_play, price_30, price_60, floor_color, description, active, sort_order
+      INSERT INTO club_courts (id, club_id, name, floor_type, wall_type, covered, lit, external_play, price_30, price_60, floor_color, description, no_light_from, sort_order)
+      VALUES (${uid()}, ${req.params.id}, ${name}, ${c.floor_type}, ${c.wall_type}, ${c.covered}, ${c.lit}, ${c.external_play}, ${c.price_30}, ${c.price_60}, ${c.floor_color}, ${c.description}, ${c.no_light_from}, ${next_order})
+      RETURNING id, name, floor_type, wall_type, covered, lit, external_play, price_30, price_60, floor_color, description, no_light_from, active, sort_order
     `;
     await syncLegacyCourtsCount(sql, req.params.id);
     res.status(201).json(court);
@@ -1221,9 +1248,9 @@ router.put('/:id/courts/:courtId', requireAuth, requireClubManage, async (req, r
         name = ${name}, floor_type = ${c.floor_type}, wall_type = ${c.wall_type},
         covered = ${c.covered}, lit = ${c.lit}, external_play = ${c.external_play},
         price_30 = ${c.price_30}, price_60 = ${c.price_60},
-        floor_color = ${c.floor_color}, description = ${c.description}, active = ${active}
+        floor_color = ${c.floor_color}, description = ${c.description}, no_light_from = ${c.no_light_from}, active = ${active}
       WHERE id = ${req.params.courtId} AND club_id = ${req.params.id}
-      RETURNING id, name, floor_type, wall_type, covered, lit, external_play, price_30, price_60, floor_color, description, active, sort_order
+      RETURNING id, name, floor_type, wall_type, covered, lit, external_play, price_30, price_60, floor_color, description, no_light_from, active, sort_order
     `;
     if (!court) return res.status(404).json({ error: 'Cancha no encontrada' });
     await syncLegacyCourtsCount(sql, req.params.id);
@@ -1266,7 +1293,7 @@ router.patch('/:id/courts/:courtId/move', requireAuth, requireClubManage, async 
     } // si ya está en la punta, no-op -- se devuelve la lista tal cual está.
 
     const updated = await sql`
-      SELECT id, name, floor_type, wall_type, covered, lit, external_play, price_30, price_60, floor_color, description, active, sort_order
+      SELECT id, name, floor_type, wall_type, covered, lit, external_play, price_30, price_60, floor_color, description, no_light_from, active, sort_order
       FROM club_courts WHERE club_id = ${req.params.id} ORDER BY sort_order ASC, created_at ASC
     `;
     res.json(updated);
@@ -1611,15 +1638,15 @@ router.post('/:id/bookings', optionalAuth, async (req, res, next) => {
     let price = null;
     let totalPrice = null;
     if (req.body?.court_id) {
-      const [court] = await sql`
-        SELECT id, name, price_30, price_60 FROM club_courts WHERE id = ${req.body.court_id} AND club_id = ${req.params.id} AND active = true
-      `;
+      const [[court], bands] = await Promise.all([
+        sql`SELECT id, name, price_30, price_60, no_light_from FROM club_courts WHERE id = ${req.body.court_id} AND club_id = ${req.params.id} AND active = true`,
+        bandsQuery(sql, req.params.id),
+      ]);
       if (!court) return res.status(400).json({ error: 'Cancha no válida' });
+      if (items.some((it) => isDark(court, it.start_time))) return res.status(400).json({ error: 'La cancha no tiene luz en ese horario' });
       court_id = court.id;
       court_name = court.name;
-      // Precio total repartido en partes iguales entre las filas; es solo informativo
-      totalPrice = computeTotalPrice(court.price_30, court.price_60, items.length);
-      price = totalPrice != null ? Math.round((totalPrice / items.length) * 100) / 100 : null;
+      ({ totalPrice, price } = groupPrice(court, bands, items));
     }
 
     try {
@@ -1721,13 +1748,13 @@ router.post('/:id/bookings/manual', requireAuth, requireClubBookingManage, async
     let court_id = null;
     let price = null;
     if (req.body?.court_id) {
-      const [court] = await sql`
-        SELECT id, price_30, price_60 FROM club_courts WHERE id = ${req.body.court_id} AND club_id = ${req.params.id} AND active = true
-      `;
+      const [[court], bands] = await Promise.all([
+        sql`SELECT id, price_30, price_60 FROM club_courts WHERE id = ${req.body.court_id} AND club_id = ${req.params.id} AND active = true`,
+        bandsQuery(sql, req.params.id),
+      ]);
       if (!court) return res.status(400).json({ error: 'Cancha no válida' });
       court_id = court.id;
-      const totalPrice = computeTotalPrice(court.price_30, court.price_60, items.length);
-      price = totalPrice != null ? Math.round((totalPrice / items.length) * 100) / 100 : null;
+      ({ price } = groupPrice(court, bands, items));
     }
 
     try {

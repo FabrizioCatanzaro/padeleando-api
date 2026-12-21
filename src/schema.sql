@@ -1090,3 +1090,21 @@ ALTER TABLE clubs ADD COLUMN IF NOT EXISTS location_checked_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS idx_clubs_province_locality ON clubs(province_id, locality);
 CREATE INDEX IF NOT EXISTS idx_clubs_location_review ON clubs(id) WHERE location_review;
 ALTER TABLE club_requests ADD COLUMN IF NOT EXISTS owner_claim JSONB;
+
+-- Reservas v2 · precios: franjas, cancha sin luz y adicional de luz
+ALTER TABLE club_courts ADD COLUMN IF NOT EXISTS no_light_from TIME;
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS light_fee NUMERIC(12,2);
+CREATE TABLE IF NOT EXISTS club_price_bands (
+  id          TEXT PRIMARY KEY,
+  club_id     TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  days        SMALLINT[] NOT NULL,
+  start_time  TIME NOT NULL,
+  end_time    TIME,
+  court_ids   TEXT[] NOT NULL DEFAULT '{}',
+  price_30    NUMERIC(12,2),
+  price_60    NUMERIC(12,2),
+  with_light  BOOLEAN NOT NULL DEFAULT false,
+  sort_order  INT NOT NULL DEFAULT 0,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_club_price_bands_club ON club_price_bands(club_id, sort_order);

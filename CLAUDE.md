@@ -11,6 +11,7 @@ The **React frontend lives in a separate repo** (`c:\Users\Fabry\Programacion\pa
 ## Current Status (updated 2026-12-20)
 
 - **In progress: Clubes base** — branch `feat/clubes-base` (both repos), stage A of the plan Club (Project doc `claude/plan-club.md`). Province and locality on clubs, filters, the request with owner claim and the location review (see [Ubicación de clubes](#ubicación-de-clubes)). Schema tested on the Neon branch `clubes-base-dev`.
+- **In progress: Reservas v2** — branch `feat/reservas-v2` (both repos), stage B of the club plan (Project doc `claude/plan-club.md`). B1 done: price bands, courts without light and the light fee (see [Precios de reservas](#precios-de-reservas)).
 - **In progress: Panel de admin** — branch `feat/admin` (both repos). New admin endpoints, broadcast by segment, `users.last_seen_at` and `admin_actions` (see [Panel de admin](#panel-de-admin)). Plan: Project doc `claude/admin-plan.md`. Queries tested on the Neon branch `admin-dev`.
 - **In progress: Vista del torneo** — branch `feat/torneo-vista` (both repos), the seven stages done: the live match lives on the server (see [En vivo](#en-vivo)), and the tournament and public-view GETs answer in one round with the viewer seed (see [HTTP behavior](#http-behavior)). Plan: Project doc `claude/torneo-vista-plan.md`. Mockups: https://claude.ai/artifact/PV5BG3fPkNN1TXBDZyN9We. `matches.started_at` is already in production; the Neon branch `torneo-vista-dev` was deleted.
 - **In progress: Perfil de club** — branch `feat/club-perfil` (both repos), pending the real test. Services, email, floor color, gallery, follows, the Resumen data in `GET /clubs/:id/events` and bookings after midnight (see [Perfil de club](#perfil-de-club)). Schema tested on the Neon branch `club-perfil-dev`.
@@ -297,6 +298,14 @@ Route sizes are uneven on purpose: `groups.js` (~1.2k lines) and `tournaments.js
 - Approving takes the admin's province and locality over the proposed ones. With a claim, `assign_owner: true` creates the club with `owner_id` and an approved `club_claims` row; without it, the claim is stored as rejected. The requester gets a notification and the mail `ClubRequestDecision` (`lib/clubRequestMail.js`).
 - Georef is called from the browser, not from here. `PATCH /admin/clubs/locations` saves a batch (only clubs without province) and computes `location_review`; `POST /admin/clubs/locations/confirm` (ids or all) and `PATCH /admin/clubs/:id/location` clear it. `GET /admin/clubs/locations` lists the clubs to complete and to review.
 - `/me/summary` returns `zone` (`lib/profile.js#profileZone`): the user's province and locality, only for Argentina, never the address.
+
+### Precios de reservas
+
+- `lib/bookingPrice.js` (pure, tested; mirror in the front's `utils/bookingPrice.js`) prices every booking. Each 30-min slot takes the first band that applies (`club_price_bands`, in `sort_order`); outside the bands it takes the court's `price_30`/`price_60`. Each run of slots with the same source is priced in 60-min blocks plus one loose 30.
+- A band has ISO weekdays (1 Monday … 7 Sunday), `start_time`, an optional `end_time` (none = until midnight; lower than the start = crosses midnight), `court_ids` (empty = every court), its own prices and `with_light`.
+- `PUT /api/clubs/:id/pricing` (`requireClubManage`) replaces the bands in the order received and `clubs.light_fee`. `GET /clubs/:id` returns `price_bands` and `light_fee`.
+- `club_courts.no_light_from`: a court without light can't be booked from that time until 6:00 (`isDark`). `POST /bookings` answers 400; the manual block doesn't check it.
+- `clubs.light_fee` is per hour and is added by hand when collecting at the club; it never enters the online price.
 
 ### HTTP behavior
 
