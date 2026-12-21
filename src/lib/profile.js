@@ -282,3 +282,9 @@ export function missingProfileFields(row = {}) {
   };
   return PROFILE_CHECKLIST.filter((k) => !has[k]);
 }
+
+/** Zona del usuario para precargar filtros: sólo provincia y localidad de Argentina, nunca la dirección. */
+export function profileZone(row) {
+  if (row?.country !== 'AR' || !row.province) return null;
+  return { province: row.province, locality: row.locality || null };
+}

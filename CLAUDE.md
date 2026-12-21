@@ -10,6 +10,7 @@ The **React frontend lives in a separate repo** (`c:\Users\Fabry\Programacion\pa
 
 ## Current Status (updated 2026-12-20)
 
+- **In progress: Clubes base** — branch `feat/clubes-base` (both repos), stage A of the plan Club (Project doc `claude/plan-club.md`). Province and locality on clubs, filters, the request with owner claim and the location review (see [Ubicación de clubes](#ubicación-de-clubes)). Schema tested on the Neon branch `clubes-base-dev`.
 - **In progress: Panel de admin** — branch `feat/admin` (both repos). New admin endpoints, broadcast by segment, `users.last_seen_at` and `admin_actions` (see [Panel de admin](#panel-de-admin)). Plan: Project doc `claude/admin-plan.md`. Queries tested on the Neon branch `admin-dev`.
 - **In progress: Vista del torneo** — branch `feat/torneo-vista` (both repos), the seven stages done: the live match lives on the server (see [En vivo](#en-vivo)), and the tournament and public-view GETs answer in one round with the viewer seed (see [HTTP behavior](#http-behavior)). Plan: Project doc `claude/torneo-vista-plan.md`. Mockups: https://claude.ai/artifact/PV5BG3fPkNN1TXBDZyN9We. `matches.started_at` is already in production; the Neon branch `torneo-vista-dev` was deleted.
 - **In progress: Perfil de club** — branch `feat/club-perfil` (both repos), pending the real test. Services, email, floor color, gallery, follows, the Resumen data in `GET /clubs/:id/events` and bookings after midnight (see [Perfil de club](#perfil-de-club)). Schema tested on the Neon branch `club-perfil-dev`.
@@ -286,6 +287,16 @@ Route sizes are uneven on purpose: `groups.js` (~1.2k lines) and `tournaments.js
 - `admin_actions` records grant, extend, revoke, gender, username and delete, with the target and a small `detail`. The sheet shows the last 10.
 - `/me/summary` adds `admin_pending` only for admins, with the same four counts as the inbox.
 - `PATCH /clubs/requests/:id` takes an optional `rejection_reason` (in the notification too); `GET /clubs/requests` returns it, the club's current location and a `similar_club` for new ones.
+
+### Ubicación de clubes
+
+- `clubs.province_id` (Georef, 2 digits), `province`, `department` (partido), `locality`, `location_review` and `location_checked_at`. Every rule lives in `lib/clubLocation.js` (tested): `parseClubLocation` takes all or nothing, `parseLocationFilter` reads `?province_id&locality` (a locality alone doesn't filter), `addressMatchesLocality` compares by whole words without accents.
+- `GET /clubs`, `GET /friendlies` and `GET /padeleros/organizers` filter by `?province_id&locality`. An organizer belongs to the locality of the clubs of their tournaments in the last 90 days. `/friendlies/localities` now groups by the real locality.
+- `POST /clubs/requests` takes JSON or multipart with the body in `data` (`lib/clubRequest.js#requestBody`). A new club needs lat/lon, province and locality. `owner: true` adds the claim (`relationship` `dueno`/`encargado`, `phone`, optional `note`) and the 3 photos; they go to Cloudinary and to `club_requests.owner_claim`.
+- `GET /clubs/requests` returns `owner_claim` and `similar_club` by name or within 300 m (`SIMILAR_CLUB_METERS`), with `distance_m`.
+- Approving takes the admin's province and locality over the proposed ones. With a claim, `assign_owner: true` creates the club with `owner_id` and an approved `club_claims` row; without it, the claim is stored as rejected. The requester gets a notification and the mail `ClubRequestDecision` (`lib/clubRequestMail.js`).
+- Georef is called from the browser, not from here. `PATCH /admin/clubs/locations` saves a batch (only clubs without province) and computes `location_review`; `POST /admin/clubs/locations/confirm` (ids or all) and `PATCH /admin/clubs/:id/location` clear it. `GET /admin/clubs/locations` lists the clubs to complete and to review.
+- `/me/summary` returns `zone` (`lib/profile.js#profileZone`): the user's province and locality, only for Argentina, never the address.
 
 ### HTTP behavior
 

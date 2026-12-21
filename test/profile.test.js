@@ -160,3 +160,12 @@ test('perfil incompleto: lista lo que falta en el orden del formulario', () => {
   assert.deepEqual(missingProfileFields(completo), []);
   assert.deepEqual(missingProfileFields({ ...completo, doc_number: null, emergency_contacts: [], side: '  ' }), ['document', 'side', 'emergency']);
 });
+
+test('zona del perfil: sólo Argentina, sin la dirección', async () => {
+  const { profileZone } = await import('../src/lib/profile.js');
+  assert.deepEqual(profileZone({ country: 'AR', province: 'Buenos Aires', locality: 'Merlo', street: 'x' }), { province: 'Buenos Aires', locality: 'Merlo' });
+  assert.deepEqual(profileZone({ country: 'AR', province: 'Córdoba', locality: '' }), { province: 'Córdoba', locality: null });
+  assert.equal(profileZone({ country: 'UY', province: 'Montevideo' }), null);
+  assert.equal(profileZone({ country: 'AR' }), null);
+  assert.equal(profileZone(null), null);
+});

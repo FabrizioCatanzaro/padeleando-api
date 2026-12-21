@@ -8,7 +8,7 @@ import { arNow } from '../lib/friendlies.js';
 import { FREE_MAX_GROUPS, FREE_TOURNAMENTS_PER_MONTH, FREE_COPAS_PER_MONTH } from '../lib/plan.js';
 import { ORGANIZER_PLANS } from '../lib/planCatalog.js';
 import { normalizeLive } from '../lib/live.js';
-import { missingProfileFields, PROFILE_CHECKLIST } from '../lib/profile.js';
+import { missingProfileFields, PROFILE_CHECKLIST, profileZone } from '../lib/profile.js';
 
 const router = Router();
 
@@ -83,7 +83,8 @@ router.get('/summary', requireAuth, async (req, res, next) => {
              OR EXISTS (SELECT 1 FROM group_collaborators gc WHERE gc.group_id = g.id AND gc.user_id = ${me})
           ) AS managed_groups,
           (SELECT row_to_json(x) FROM (
-             SELECT nationality, birth_date, gender, doc_type, doc_number, whatsapp, hand, side, emergency_contacts
+             SELECT nationality, birth_date, gender, doc_type, doc_number, whatsapp, hand, side, emergency_contacts,
+                    country, province, locality
              FROM users WHERE id = ${me}) x
           ) AS perfil,
           (SELECT CASE WHEN u.role = 'admin' THEN (
@@ -105,6 +106,7 @@ router.get('/summary', requireAuth, async (req, res, next) => {
       live: counts.live,
       managed_groups: counts.managed_groups,
       profile: { missing: missingProfileFields(counts.perfil ?? {}), total: PROFILE_CHECKLIST.length },
+      zone: profileZone(counts.perfil),
       ...(counts.admin_pending != null && { admin_pending: counts.admin_pending }),
     });
   } catch (err) { next(err); }
