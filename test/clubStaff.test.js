@@ -18,6 +18,9 @@ test('acceso por área', () => {
   assert.equal(clubAccess({ is_owner: true }, 'caja'), true);
   assert.equal(clubAccess({ is_admin: true, perms: null }, 'config'), true);
   assert.equal(clubAccess({ perms: ['reservas'] }, 'reservas'), true);
+  assert.equal(clubAccess({ perms: ['caja'] }, ['stock', 'caja']), true);
+  assert.equal(clubAccess({ perms: ['caja'] }, ['stock', 'config']), false);
+  assert.equal(clubAccess({ perms: ['caja'] }, null), false);
   assert.equal(clubAccess({ perms: ['reservas'] }, 'config'), false);
   assert.equal(clubAccess({ perms: null }, 'reservas'), false);
   assert.equal(clubAccess(null, 'reservas'), false);

@@ -1202,3 +1202,70 @@ CREATE INDEX IF NOT EXISTS idx_bookings_reminder ON bookings(date) WHERE status 
 -- Reservas v2 · el jugador puede dejar de recibir los mails de sus reservas o el recordatorio
 ALTER TABLE users ADD COLUMN IF NOT EXISTS mail_bookings  BOOLEAN NOT NULL DEFAULT true;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS mail_reminders BOOLEAN NOT NULL DEFAULT true;
+
+-- Etapa C · catálogo del club: cajas, medios de pago, categorías, productos y adicionales
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS bar_tables     SMALLINT NOT NULL DEFAULT 6;
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS court_tabs     BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS kitchen_orders BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS shop_seeded    BOOLEAN NOT NULL DEFAULT false;
+CREATE TABLE IF NOT EXISTS club_registers (
+  id            TEXT PRIMARY KEY,
+  club_id       TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  name          TEXT NOT NULL,
+  description   TEXT,
+  opening_float NUMERIC(12,2) NOT NULL DEFAULT 0,
+  is_main       BOOLEAN NOT NULL DEFAULT false,
+  active        BOOLEAN NOT NULL DEFAULT true,
+  sort_order    INT NOT NULL DEFAULT 0,
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_club_registers_club ON club_registers(club_id);
+CREATE TABLE IF NOT EXISTS club_payment_methods (
+  id         TEXT PRIMARY KEY,
+  club_id    TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  kind       TEXT NOT NULL CHECK (kind IN ('cash', 'transfer', 'mercadopago', 'debit', 'credit', 'account', 'other')),
+  name       TEXT NOT NULL,
+  active     BOOLEAN NOT NULL DEFAULT true,
+  sort_order INT NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_club_payment_methods_club ON club_payment_methods(club_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_club_payment_kind ON club_payment_methods(club_id, kind) WHERE kind <> 'other';
+CREATE TABLE IF NOT EXISTS club_product_categories (
+  id         TEXT PRIMARY KEY,
+  club_id    TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  name       TEXT NOT NULL,
+  extras     BOOLEAN NOT NULL DEFAULT false,
+  sort_order INT NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_club_product_categories_club ON club_product_categories(club_id);
+CREATE TABLE IF NOT EXISTS club_products (
+  id              TEXT PRIMARY KEY,
+  club_id         TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  category_id     TEXT REFERENCES club_product_categories(id) ON DELETE SET NULL,
+  name            TEXT NOT NULL,
+  price           NUMERIC(12,2) NOT NULL CHECK (price >= 0),
+  cost            NUMERIC(12,2) CHECK (cost >= 0),
+  photo_url       TEXT,
+  photo_public_id TEXT,
+  track_stock     BOOLEAN NOT NULL DEFAULT false,
+  stock_qty       INT NOT NULL DEFAULT 0,
+  stock_min       INT,
+  register_ids    TEXT[] NOT NULL DEFAULT '{}',
+  active          BOOLEAN NOT NULL DEFAULT true,
+  created_by      TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_club_products_club ON club_products(club_id);
+CREATE TABLE IF NOT EXISTS club_extras (
+  id         TEXT PRIMARY KEY,
+  club_id    TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  name       TEXT NOT NULL,
+  price      NUMERIC(12,2) NOT NULL CHECK (price >= 0),
+  active     BOOLEAN NOT NULL DEFAULT true,
+  sort_order INT NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_club_extras_club ON club_extras(club_id);

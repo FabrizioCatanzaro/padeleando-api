@@ -14,11 +14,11 @@ export function parsePerms(list) {
 /** Encargados: libres mientras el plan Club está apagado; después, solo con el plan. */
 export const canHaveStaff = (ownerHasClubPlan, enabled = CLUB_PLAN_ENABLED) => !enabled || !!ownerHasClubPlan;
 
-/** Quién puede gestionar un área: el dueño, el admin según el caso, o el encargado con ese permiso. */
+/** Quién puede gestionar un área: el dueño, el admin según el caso, o el encargado con ese permiso (o alguno de la lista). */
 export function clubAccess(ctx, perm) {
   if (!ctx) return false;
   if (ctx.is_owner || ctx.is_admin) return true;
-  return Array.isArray(ctx.perms) && ctx.perms.includes(perm);
+  return Array.isArray(ctx.perms) && [].concat(perm ?? []).some((p) => ctx.perms.includes(p));
 }
 
 /** "Reservas, Caja y bar" */

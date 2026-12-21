@@ -148,3 +148,7 @@ export const requireClubBookingManage = clubGuard('reservas', true);
 
 // Mercado Pago del club: solo el dueño o un admin
 export const requireClubOwner = clubGuard(null, false);
+
+// Catálogo del club: lo ve quien vende o maneja stock, lo edita quien maneja stock o la configuración
+export const requireClubShopRead = clubGuard(['caja', 'stock', 'config'], false);
+export const requireClubCatalog = clubGuard(['stock', 'config'], false);

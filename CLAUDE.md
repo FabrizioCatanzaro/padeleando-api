@@ -12,6 +12,7 @@ The **React frontend lives in a separate repo** (`c:\Users\Fabry\Programacion\pa
 
 - **In progress: Clubes base** — branch `feat/clubes-base` (both repos), stage A of the plan Club (Project doc `claude/plan-club.md`). Province and locality on clubs, filters, the request with owner claim and the location review (see [Ubicación de clubes](#ubicación-de-clubes)). Schema tested on the Neon branch `clubes-base-dev`.
 - **In progress: Reservas v2** — branch `feat/reservas-v2` (both repos), stage B of the club plan (Project doc `claude/plan-club.md`). B1 and B2 done: price bands, courts without light and the light fee (see [Precios de reservas](#precios-de-reservas)); club staff with permissions by area (see [Encargados de club](#encargados-de-club)). B3 done: online full payment, deposit or pay at the club, 10-min hold, cancellation deadline and refunds (see [Cobro de reservas](#cobro-de-reservas)). B4 done: weekly fixed turns (see [Turnos fijos](#turnos-fijos)). B5 done: booking mails, 24 h reminder and daily agenda (see [Avisos de reservas](#avisos-de-reservas)). B6 done: club panel endpoints (see [Panel del club](#panel-del-club)).
+- **In progress: Caja, bar y stock (etapa C)** — branch `feat/club-caja` (both repos), its own PR after A+B. C1a done: the club's catalog and cash setup (see [Catálogo del club](#catálogo-del-club)). Next: C1b cash registers, C1c counter sale, C1d phone and offline. Plan: Project doc `claude/plan-club.md`. Mockup: https://claude.ai/artifact/X1TFBbPrmGcNQKXDyaocFY. Schema tested on the Neon branch `club-caja-dev`.
 - **In progress: Panel de admin** — branch `feat/admin` (both repos). New admin endpoints, broadcast by segment, `users.last_seen_at` and `admin_actions` (see [Panel de admin](#panel-de-admin)). Plan: Project doc `claude/admin-plan.md`. Queries tested on the Neon branch `admin-dev`.
 - **In progress: Vista del torneo** — branch `feat/torneo-vista` (both repos), the seven stages done: the live match lives on the server (see [En vivo](#en-vivo)), and the tournament and public-view GETs answer in one round with the viewer seed (see [HTTP behavior](#http-behavior)). Plan: Project doc `claude/torneo-vista-plan.md`. Mockups: https://claude.ai/artifact/PV5BG3fPkNN1TXBDZyN9We. `matches.started_at` is already in production; the Neon branch `torneo-vista-dev` was deleted.
 - **In progress: Perfil de club** — branch `feat/club-perfil` (both repos), pending the real test. Services, email, floor color, gallery, follows, the Resumen data in `GET /clubs/:id/events` and bookings after midnight (see [Perfil de club](#perfil-de-club)). Schema tested on the Neon branch `club-perfil-dev`.
@@ -347,6 +348,16 @@ Route sizes are uneven on purpose: `groups.js` (~1.2k lines) and `tournaments.js
 - `GET /clubs/:id/agenda?date=` (`requireClubBookingManage`, no-store) feeds the front's `/club/:id/panel` in one round: the day's booking rows (and the early morning of the next day) with names and payments, the fixed-turn dates that block (`fixed`), the upcoming pending groups (`pending`, 30 max) and the upcoming absence notices (`avisos`).
 - `PATCH /clubs/:id/booking-settings` (`requireClubManage`) saves only the booking settings (`parsePayConfig` + horizon). Use it from the panel: `PUT /clubs/:id` rewrites the club's whole data.
 - Club mails link to the panel (`/club/:id/panel`).
+
+
+### Catálogo del club
+
+- `routes/clubShop.js` (mounted at `/api`), rules in `lib/clubShop.js` (tested). Tables `club_registers` (cajas), `club_payment_methods`, `club_product_categories`, `club_products`, `club_extras` (adicionales); `clubs.bar_tables`, `court_tabs`, `kitchen_orders` and `shop_seeded`.
+- `GET /clubs/:id/shop` (`requireClubShopRead`: caja, stock or config) returns bar, active registers, every payment method, categories, active extras and every product. The first call seeds the defaults in one statement (Recepción, the six payment methods with Crédito and Cuenta corriente off, Bebidas, Comidas with extras, Tienda, Alquiler de paletas); `shop_seeded` makes it run once.
+- `PUT /clubs/:id/shop/config` (`requireClubManage`) saves registers, payment methods, categories, extras and bar in one transaction. Rows that don't come back are turned off (registers, methods, extras: sales will point at them) or deleted (categories: their products stay without one). Ids from the body only count if they belong to the club. Efectivo is always on; fixed kinds keep their name; up to 5 own methods.
+- Products: `POST` / `PUT /clubs/:id/products(/:productId)` and `POST` / `DELETE .../photo` (`requireClubCatalog`: stock or config). Money is whole pesos. `register_ids` empty means every register. The stock count is set only on create: later it moves with sales, purchases and adjustments. Archive with `active: false`, never delete.
+- `clubAccess` takes a permission or a list (any of them).
+- The Club plan gate for these tools goes on when C1 ends, with `CLUB_PLAN_ENABLED`.
 
 ### HTTP behavior
 
