@@ -99,3 +99,20 @@ export function parseLightFee(v) {
   const n = parsePrice(v);
   return Number.isNaN(n) ? { error: 'El adicional de luz no es válido' } : { value: n };
 }
+
+/** Precio base de cada cancha: solo canchas del club, sin repetir. */
+export function parseCourtPrices(list, courtIds = []) {
+  if (!Array.isArray(list)) return { error: 'Precios de canchas inválidos' };
+  const valid = new Set(courtIds);
+  const seen = new Set();
+  const prices = [];
+  for (const c of list) {
+    if (!valid.has(c?.id) || seen.has(c.id)) continue;
+    seen.add(c.id);
+    const price_30 = parsePrice(c.price_30);
+    const price_60 = parsePrice(c.price_60);
+    if (Number.isNaN(price_30) || Number.isNaN(price_60)) return { error: 'Revisá los precios de las canchas' };
+    prices.push({ id: c.id, price_30, price_60 });
+  }
+  return { prices };
+}

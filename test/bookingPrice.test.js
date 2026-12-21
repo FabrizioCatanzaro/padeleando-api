@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { isoWeekday, bandApplies, isDark, blockPrice, bookingPrice, parseBands, parseNoLightFrom, parseLightFee } from '../src/lib/bookingPrice.js';
+import { isoWeekday, bandApplies, isDark, blockPrice, bookingPrice, parseBands, parseNoLightFrom, parseLightFee, parseCourtPrices } from '../src/lib/bookingPrice.js';
 import { parseBookingHorizon } from '../src/lib/bookingSlots.js';
 
 const C1 = { id: 'c1', price_30: 20000, price_60: 36000 };
@@ -83,4 +83,11 @@ test('anticipación entre las opciones del club', () => {
   assert.deepEqual(parseBookingHorizon('30'), { value: 30 });
   assert.deepEqual(parseBookingHorizon(undefined), { value: undefined });
   assert.ok(parseBookingHorizon(10).error);
+});
+
+test('parseCourtPrices: solo canchas del club, sin repetir', () => {
+  assert.deepEqual(parseCourtPrices([{ id: 'a', price_30: '9000', price_60: '' }, { id: 'zz', price_60: 1 }, { id: 'a', price_60: 5 }], ['a', 'b']),
+    { prices: [{ id: 'a', price_30: 9000, price_60: null }] });
+  assert.ok(parseCourtPrices([{ id: 'a', price_60: -1 }], ['a']).error);
+  assert.ok(parseCourtPrices('x', ['a']).error);
 });

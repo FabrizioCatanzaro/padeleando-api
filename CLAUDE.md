@@ -304,7 +304,7 @@ Route sizes are uneven on purpose: `groups.js` (~1.2k lines) and `tournaments.js
 
 - `lib/bookingPrice.js` (pure, tested; mirror in the front's `utils/bookingPrice.js`) prices every booking. Each 30-min slot takes the first band that applies (`club_price_bands`, in `sort_order`); outside the bands it takes the court's `price_30`/`price_60`. Each run of slots with the same source is priced in 60-min blocks plus one loose 30.
 - A band has ISO weekdays (1 Monday … 7 Sunday), `start_time`, an optional `end_time` (none = until midnight; lower than the start = crosses midnight), `court_ids` (empty = every court), its own prices and `with_light`.
-- `PUT /api/clubs/:id/pricing` (`requireClubManage`) replaces the bands in the order received and `clubs.light_fee`. `GET /clubs/:id` returns `price_bands` and `light_fee`.
+- `PUT /api/clubs/:id/pricing` (`requireClubManage`) replaces the bands in the order received and `clubs.light_fee`. With `court_prices` (`parseCourtPrices`: courts of the club only) it also sets each court's `price_30`/`price_60` in the same round and answers them back; the panel loads the court prices only there. `GET /clubs/:id` returns `price_bands` and `light_fee`.
 - `club_courts.no_light_from`: a court without light can't be booked from that time until 6:00 (`isDark`). `POST /bookings` answers 400; the manual block doesn't check it.
 - `clubs.light_fee` is per hour and is added by hand when collecting at the club; it never enters the online price.
 - `clubs.booking_horizon_days` (`BOOKING_HORIZON_OPTIONS` in `lib/bookingSlots.js`, default 14) limits `POST /bookings`. The manual block has no horizon.

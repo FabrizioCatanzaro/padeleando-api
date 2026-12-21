@@ -26,7 +26,7 @@ import { createBookingCheckout, holdUntilFrom, expireHolds, refundBooking } from
 import { fixedRows, fixedConflict } from '../lib/fixedTurns.js';
 import { notifyBooking } from '../lib/bookingMail.js';
 import { loadFixedTurns } from './fixedTurns.js';
-import { bookingPrice, isDark, parseBands, parseLightFee, parseNoLightFrom } from '../lib/bookingPrice.js';
+import { bookingPrice, isDark, parseBands, parseCourtPrices, parseLightFee, parseNoLightFrom } from '../lib/bookingPrice.js';
 import { sendClubDecisionMail } from '../lib/clubRequestMail.js';
 import { requestBody, parseOwnerClaim, claimPhotos, SIMILAR_CLUB_METERS, RELATIONSHIP_LABEL } from '../lib/clubRequest.js';
 
@@ -1217,7 +1217,7 @@ router.patch('/:id/booking-settings', requireAuth, requireClubManage, async (req
   } catch (err) { next(err); }
 });
 
-// PUT /api/clubs/:id/pricing: reemplaza las franjas en el orden recibido y el adicional de luz
+// PUT /api/clubs/:id/pricing: franjas en el orden recibido, adicional de luz y, si llega, el precio base de cada cancha
 router.put('/:id/pricing', requireAuth, requireClubManage, async (req, res, next) => {
   try {
     const sql = getDb();
@@ -1226,15 +1226,25 @@ router.put('/:id/pricing', requireAuth, requireClubManage, async (req, res, next
     if (error) return res.status(400).json({ error });
     const light = parseLightFee(req.body?.light_fee);
     if (light.error) return res.status(400).json({ error: light.error });
+    const cp = req.body?.court_prices !== undefined ? parseCourtPrices(req.body.court_prices, courts.map((c) => c.id)) : null;
+    if (cp?.error) return res.status(400).json({ error: cp.error });
     const rows = bands.map((b) => ({ ...b, id: uid() }));
-    const [, [club]] = await Promise.all([sql`
+    const [, [club], courtPrices] = await Promise.all([sql`
       WITH del AS (DELETE FROM club_price_bands WHERE club_id = ${req.params.id})
       INSERT INTO club_price_bands (id, club_id, days, start_time, end_time, court_ids, price_30, price_60, with_light, sort_order)
       SELECT x.id, ${req.params.id}, x.days, x.start_time, x.end_time, x.court_ids, x.price_30, x.price_60, x.with_light, x.sort_order
       FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb)
         AS x(id text, days smallint[], start_time time, end_time time, court_ids text[], price_30 numeric, price_60 numeric, with_light boolean, sort_order int)
-    `, sql`UPDATE clubs SET light_fee = ${light.value} WHERE id = ${req.params.id} RETURNING light_fee`]);
-    res.json({ price_bands: await bandsQuery(sql, req.params.id), light_fee: club.light_fee });
+    `, sql`UPDATE clubs SET light_fee = ${light.value} WHERE id = ${req.params.id} RETURNING light_fee`,
+    cp?.prices.length ? sql`
+      UPDATE club_courts cc SET price_30 = x.price_30, price_60 = x.price_60
+      FROM jsonb_to_recordset(${JSON.stringify(cp.prices)}::jsonb) AS x(id text, price_30 numeric, price_60 numeric)
+      WHERE cc.id = x.id AND cc.club_id = ${req.params.id}
+      RETURNING cc.id, cc.price_30, cc.price_60
+    ` : null]);
+    const out = { price_bands: await bandsQuery(sql, req.params.id), light_fee: club.light_fee };
+    if (cp) out.court_prices = courtPrices ?? [];
+    res.json(out);
   } catch (err) { next(err); }
 });
 
