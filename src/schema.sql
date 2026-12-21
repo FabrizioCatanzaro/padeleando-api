@@ -553,12 +553,16 @@ CREATE INDEX IF NOT EXISTS idx_bookings_group ON bookings(group_id);
 -- Dos índices únicos parciales porque un court_id NULL no colisiona; solo "confirmed" bloquea
 DROP INDEX IF EXISTS uq_bookings_slot_with_court;
 DROP INDEX IF EXISTS uq_bookings_slot_no_court;
+-- Reservas v2: un turno guardado mientras se paga también bloquea; status queda sin CHECK hasta acá
+ALTER TABLE bookings DROP CONSTRAINT IF EXISTS bookings_status_check;
+ALTER TABLE bookings ADD CONSTRAINT bookings_status_check
+  CHECK (status IN ('pending', 'confirmed', 'rejected', 'awaiting_payment', 'expired'));
 CREATE UNIQUE INDEX IF NOT EXISTS uq_bookings_slot_with_court
   ON bookings(club_id, court_id, date, start_time)
-  WHERE status = 'confirmed' AND court_id IS NOT NULL;
+  WHERE status IN ('confirmed', 'awaiting_payment') AND court_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_bookings_slot_no_court
   ON bookings(club_id, date, start_time)
-  WHERE status = 'confirmed' AND court_id IS NULL;
+  WHERE status IN ('confirmed', 'awaiting_payment') AND court_id IS NULL;
 
 -- ─── Fase 4: turnos de 30 min, precio por 30/60 min ───
 ALTER TABLE clubs ALTER COLUMN slot_minutes SET DEFAULT 30;
@@ -1137,3 +1141,26 @@ ALTER TABLE bookings ADD COLUMN IF NOT EXISTS decided_by TEXT REFERENCES users(i
 
 -- Reservas v2 · anticipación máxima para reservar, en días
 ALTER TABLE clubs ADD COLUMN IF NOT EXISTS booking_horizon_days INT NOT NULL DEFAULT 14;
+
+-- Reservas v2 · cobro, seña, confirmación automática y plazo de cancelación
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS booking_auto_confirm  BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS booking_pay_full      BOOLEAN;
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS booking_pay_deposit   BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS booking_deposit_type  TEXT CHECK (booking_deposit_type IN ('percent', 'amount'));
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS booking_deposit_value NUMERIC(12,2);
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS booking_pay_club      BOOLEAN;
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS booking_cancel_hours  INT NOT NULL DEFAULT 24;
+ALTER TABLE bookings ADD COLUMN IF NOT EXISTS pay_mode        TEXT CHECK (pay_mode IN ('full', 'deposit', 'club'));
+ALTER TABLE bookings ADD COLUMN IF NOT EXISTS online_amount   NUMERIC(12,2);
+ALTER TABLE bookings ADD COLUMN IF NOT EXISTS deposit_amount  NUMERIC(12,2);
+ALTER TABLE bookings ADD COLUMN IF NOT EXISTS balance_amount  NUMERIC(12,2);
+ALTER TABLE bookings ADD COLUMN IF NOT EXISTS amount_paid     NUMERIC(12,2);
+ALTER TABLE bookings ADD COLUMN IF NOT EXISTS hold_until      TIMESTAMPTZ;
+ALTER TABLE bookings ADD COLUMN IF NOT EXISTS cancel_until    TIMESTAMPTZ;
+ALTER TABLE bookings ADD COLUMN IF NOT EXISTS mp_init_point   TEXT;
+ALTER TABLE bookings ADD COLUMN IF NOT EXISTS refund_amount   NUMERIC(12,2);
+ALTER TABLE bookings ADD COLUMN IF NOT EXISTS refund_status   TEXT CHECK (refund_status IN ('refunded', 'refund_failed'));
+ALTER TABLE bookings ADD COLUMN IF NOT EXISTS refund_error    TEXT;
+ALTER TABLE bookings ADD COLUMN IF NOT EXISTS balance_paid_at TIMESTAMPTZ;
+ALTER TABLE bookings ADD COLUMN IF NOT EXISTS balance_paid_by TEXT REFERENCES users(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS idx_bookings_hold ON bookings(club_id) WHERE status = 'awaiting_payment';

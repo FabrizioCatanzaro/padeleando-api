@@ -11,7 +11,7 @@ The **React frontend lives in a separate repo** (`c:\Users\Fabry\Programacion\pa
 ## Current Status (updated 2026-12-20)
 
 - **In progress: Clubes base** — branch `feat/clubes-base` (both repos), stage A of the plan Club (Project doc `claude/plan-club.md`). Province and locality on clubs, filters, the request with owner claim and the location review (see [Ubicación de clubes](#ubicación-de-clubes)). Schema tested on the Neon branch `clubes-base-dev`.
-- **In progress: Reservas v2** — branch `feat/reservas-v2` (both repos), stage B of the club plan (Project doc `claude/plan-club.md`). B1 and B2 done: price bands, courts without light and the light fee (see [Precios de reservas](#precios-de-reservas)); club staff with permissions by area (see [Encargados de club](#encargados-de-club)).
+- **In progress: Reservas v2** — branch `feat/reservas-v2` (both repos), stage B of the club plan (Project doc `claude/plan-club.md`). B1 and B2 done: price bands, courts without light and the light fee (see [Precios de reservas](#precios-de-reservas)); club staff with permissions by area (see [Encargados de club](#encargados-de-club)). B3 done: online full payment, deposit or pay at the club, 10-min hold, cancellation deadline and refunds (see [Cobro de reservas](#cobro-de-reservas)).
 - **In progress: Panel de admin** — branch `feat/admin` (both repos). New admin endpoints, broadcast by segment, `users.last_seen_at` and `admin_actions` (see [Panel de admin](#panel-de-admin)). Plan: Project doc `claude/admin-plan.md`. Queries tested on the Neon branch `admin-dev`.
 - **In progress: Vista del torneo** — branch `feat/torneo-vista` (both repos), the seven stages done: the live match lives on the server (see [En vivo](#en-vivo)), and the tournament and public-view GETs answer in one round with the viewer seed (see [HTTP behavior](#http-behavior)). Plan: Project doc `claude/torneo-vista-plan.md`. Mockups: https://claude.ai/artifact/PV5BG3fPkNN1TXBDZyN9We. `matches.started_at` is already in production; the Neon branch `torneo-vista-dev` was deleted.
 - **In progress: Perfil de club** — branch `feat/club-perfil` (both repos), pending the real test. Services, email, floor color, gallery, follows, the Resumen data in `GET /clubs/:id/events` and bookings after midnight (see [Perfil de club](#perfil-de-club)). Schema tested on the Neon branch `club-perfil-dev`.
@@ -315,6 +315,15 @@ Route sizes are uneven on purpose: `groups.js` (~1.2k lines) and `tournaments.js
 - Staff is free while `CLUB_PLAN_ENABLED` is false; after that, only with the owner's Club plan (`canHaveStaff`, 403 `plan_limit`). Removing the plan never removes staff.
 - `bookings.created_by` and `decided_by` record who blocked or decided a booking.
 - Notifications: `club_staff_invite` (body = club name, `staff_invite_status` joined on read) and `club_staff_joined` (entity = club, body = perms).
+
+### Cobro de reservas
+
+- Pure rules in `lib/bookingPolicy.js` (tested; mirror in the front's `utils/bookingPolicy.js`): `payConfig`, `payOptions`, `depositAmount`, `bookingPlan`, `cancelUntil`, `refundOnCancel`, `parsePayConfig`. MP side in `lib/bookingPayment.js`: `createBookingCheckout` (club's own token, expires with the hold, no cash or ATM), `expireHolds`, `refundBooking`.
+- Club settings: `booking_auto_confirm`, `booking_pay_full`, `booking_pay_deposit` (+ `booking_deposit_type` `percent`/`amount` and `booking_deposit_value`), `booking_pay_club`, `booking_cancel_hours`. A NULL `booking_pay_full`/`booking_pay_club` means "as before B3": full payment when MP is linked, pay at the club otherwise. Paying online needs MP linked, `can_collect_online` and a price; otherwise the only option is the club.
+- `POST /clubs/:id/bookings` takes `pay` (`full`, `deposit`, `club`). Online: status `awaiting_payment` with `hold_until` (10 min), which blocks the slot (both unique indexes cover it) and is shown as `confirmed` in the public GET. Holds expire on read (`expireHolds` before inserting; `expired` status). Club: `pending`, or `confirmed` with auto-confirm. Each row stores `pay_mode`, `online_amount`, `deposit_amount` (kept on a late cancel), `balance_amount` and `cancel_until`.
+- The webhook (`applyBookingPayment`) confirms on an approved payment, even after the hold expired if the slot is still free; if the slot was taken it rejects the booking and refunds everything. It notifies the owner and the `reservas` staff.
+- Cancel: the player (`PATCH /api/bookings/mine/:groupId`) gets everything back before `cancel_until`; after it the club keeps the deposit (or everything paid when no deposit was configured). The club freeing a booking always refunds everything. Refunds never throw: `refund_status` `refunded`/`refund_failed`.
+- `PATCH /clubs/:id/bookings/:groupId` with `{ balance_paid: true }` marks the balance collected (`balance_paid_at`, `balance_paid_by`) until the till exists.
 
 ### HTTP behavior
 
