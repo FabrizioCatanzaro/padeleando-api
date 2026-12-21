@@ -26,9 +26,15 @@ const SECRET       = process.env.JWT_SECRET;
 const IS_PROD      = process.env.NODE_ENV === 'production';
 const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 
-// Clubes del usuario como dueño verificado, para no pedirlos aparte al abrir el menú
+// Clubes del usuario como dueño o encargado, para no pedirlos aparte al abrir el menú
 async function getOwnedClubs(sql, userId) {
-  return sql`SELECT id, name, photo_url FROM clubs WHERE owner_id = ${userId} ORDER BY name ASC`;
+  return sql`
+    SELECT c.id, c.name, c.photo_url, (c.owner_id = ${userId}) AS is_owner, cs.perms
+    FROM clubs c
+    LEFT JOIN club_staff cs ON cs.club_id = c.id AND cs.user_id = ${userId}
+    WHERE c.owner_id = ${userId} OR cs.user_id IS NOT NULL
+    ORDER BY c.name ASC
+  `;
 }
 
 // ── Mailer ────────────────────────────────────────────────────────────────────

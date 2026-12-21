@@ -396,7 +396,8 @@ ALTER TABLE IF EXISTS notifications ADD CONSTRAINT notifications_type_check
                   'booking_cancelled','registration_received','registration_decided','registration_partner',
                   'friendly_added','friendly_joined','friendly_left','friendly_removed','friendly_full',
                   'friendly_updated','friendly_proposal','friendly_confirmed','friendly_cancelled','friendly_reminder',
-                  'registration_refund_failed','commission_due','club_tournament_signup','join_request_decided'));
+                  'registration_refund_failed','commission_due','club_tournament_signup','join_request_decided',
+                  'club_staff_invite','club_staff_joined'));
 
 -- Broadcasts de admin: lista de destinatarios cuando target = 'user' (varios usuarios).
 -- La tabla vive en migration_admin_broadcasts.sql; el IF EXISTS evita fallar si aún no se creó.
@@ -1108,3 +1109,28 @@ CREATE TABLE IF NOT EXISTS club_price_bands (
   created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_club_price_bands_club ON club_price_bands(club_id, sort_order);
+
+-- Reservas v2 · encargados del club con permisos por área
+CREATE TABLE IF NOT EXISTS club_staff (
+  club_id   TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  user_id   TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  perms     TEXT[] NOT NULL DEFAULT '{reservas}',
+  added_by  TEXT REFERENCES users(id) ON DELETE SET NULL,
+  added_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (club_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_club_staff_user ON club_staff(user_id);
+CREATE TABLE IF NOT EXISTS club_staff_invitations (
+  id                 TEXT PRIMARY KEY,
+  club_id            TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  invited_by         TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  invited_identifier TEXT,
+  invited_user_id    TEXT REFERENCES users(id) ON DELETE CASCADE,
+  perms              TEXT[] NOT NULL,
+  token_hash         TEXT UNIQUE,
+  status             TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','accepted','rejected','cancelled')),
+  created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_club_staff_inv_club ON club_staff_invitations(club_id) WHERE status = 'pending';
+ALTER TABLE bookings ADD COLUMN IF NOT EXISTS created_by TEXT REFERENCES users(id) ON DELETE SET NULL;
+ALTER TABLE bookings ADD COLUMN IF NOT EXISTS decided_by TEXT REFERENCES users(id) ON DELETE SET NULL;

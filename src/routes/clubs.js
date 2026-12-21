@@ -4,7 +4,7 @@ import { MercadoPagoConfig, Preference, Payment } from 'mercadopago';
 import { getDb, withTransaction } from '../db.js';
 import { uid }    from '../uid.js';
 import { requireAuth, requireAdmin, optionalAuth } from '../middleware/auth.js';
-import { requireClubManage, requireClubBookingManage } from '../middleware/access.js';
+import { requireClubManage, requireClubBookingManage, requireClubOwner } from '../middleware/access.js';
 import { uploadClubPhoto, uploadClubHeader, uploadClubClaimPhotos } from '../middleware/upload.js';
 import { uploadBuffer, deleteByPublicId } from '../lib/cloudinary.js';
 import { countBracketPlayed } from '../lib/profileStats.js';
@@ -20,6 +20,7 @@ import { CLUB_PLAN_ENABLED, plansWith } from '../lib/planCatalog.js';
 import { saveUserMp, exchangeCode, backWithResult } from '../lib/mpAccount.js';
 import { releasePendingLinks } from '../lib/registrationPayment.js';
 import { parseClubLocation, parseLocationFilter, hasLocation } from '../lib/clubLocation.js';
+import { STAFF_PERMS } from '../lib/clubStaff.js';
 import { bookingPrice, isDark, parseBands, parseLightFee, parseNoLightFrom } from '../lib/bookingPrice.js';
 import { sendClubDecisionMail } from '../lib/clubRequestMail.js';
 import { requestBody, parseOwnerClaim, claimPhotos, SIMILAR_CLUB_METERS, RELATIONSHIP_LABEL } from '../lib/clubRequest.js';
@@ -522,7 +523,7 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
     // ve también las deshabilitadas temporalmente, para poder reactivarlas).
     // Filtrar por gestión exacta requiere saber owner_id, que recién se sabe
     // con `club` resuelto -- se filtra en JS un poco más abajo.
-    const [[club], [agg], brackets, courtsList, [pendingBookings], photos, [follows], priceBands] = await Promise.all([
+    const [[club], [agg], brackets, courtsList, [pendingBookings], photos, [follows], priceBands, [staff]] = await Promise.all([
       sql`
         SELECT c.id, c.name, c.photo_url, c.header_url, c.social_links,
         c.contact_phone, c.contact_whatsapp,
@@ -588,15 +589,17 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
         FROM club_follows WHERE club_id = ${req.params.id}
       `,
       bandsQuery(sql, req.params.id),
+      sql`SELECT perms FROM club_staff WHERE club_id = ${req.params.id} AND user_id = ${viewerId}`,
     ]);
 
     if (!club) return res.status(404).json({ error: 'Club no encontrado' });
 
     const bracketPlayed = brackets.reduce((n, r) => n + countBracketPlayed(r.bracket) + countBracketPlayed(r.bracket_plata), 0);
-    const isManager = req.user?.role === 'admin' || club.is_owner === true;
+    const perms = staff?.perms ?? [];
+    const isManager = req.user?.role === 'admin' || club.is_owner === true || perms.includes('config');
     const courts_list = isManager ? courtsList : courtsList.filter((c) => c.active);
     // Más estricto que isManager: el admin solo gestiona reservas de clubes sin dueño
-    const canManageBookings = club.is_owner === true || (req.user?.role === 'admin' && !club.has_owner);
+    const canManageBookings = club.is_owner === true || (req.user?.role === 'admin' && !club.has_owner) || perms.includes('reservas');
 
     const { owner_has_club_plan, ...publicClub } = club;
     res.json({
@@ -607,6 +610,8 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
       is_following: !!follows?.mine,
       courts_list,
       price_bands: priceBands,
+      can_manage: isManager,
+      viewer_perms: club.is_owner ? STAFF_PERMS : perms,
       can_manage_bookings: canManageBookings,
       pending_bookings_count: canManageBookings ? (pendingBookings?.n ?? 0) : undefined,
       stats: {
@@ -1196,9 +1201,14 @@ async function syncLegacyCourtsCount(sql, clubId) {
 router.get('/:id/courts', optionalAuth, async (req, res, next) => {
   try {
     const sql = getDb();
-    const [club] = await sql`SELECT owner_id FROM clubs WHERE id = ${req.params.id}`;
+    const viewerId = req.user?.id ?? null;
+    const [club] = await sql`
+      SELECT owner_id,
+             EXISTS (SELECT 1 FROM club_staff cs WHERE cs.club_id = clubs.id AND cs.user_id = ${viewerId} AND 'config' = ANY(cs.perms)) AS is_config
+      FROM clubs WHERE id = ${req.params.id}
+    `;
     if (!club) return res.status(404).json({ error: 'Club no encontrado' });
-    const isManager = req.user?.role === 'admin' || (!!req.user && req.user.id === club.owner_id);
+    const isManager = req.user?.role === 'admin' || (!!viewerId && viewerId === club.owner_id) || club.is_config;
     const courts = await sql`
       SELECT id, name, floor_type, wall_type, covered, lit, external_play, price_30, price_60, floor_color, description, no_light_from, active, sort_order
       FROM club_courts
@@ -1303,7 +1313,7 @@ router.patch('/:id/courts/:courtId/move', requireAuth, requireClubManage, async 
 // ── Mercado Pago Connect del club (Premium) ─────────────────────────────────
 // El dueño vincula su propia cuenta de MP para cobrar reservas desde la app.
 // GET /:id/mercadopago/connect: arma la URL de autorización de MP. Plan Club cuando esté habilitado.
-router.get('/:id/mercadopago/connect', requireAuth, requireClubManage, async (req, res, next) => {
+router.get('/:id/mercadopago/connect', requireAuth, requireClubOwner, async (req, res, next) => {
   try {
     const sql = getDb();
     const [club] = await sql`
@@ -1389,7 +1399,7 @@ router.get('/mercadopago/callback', async (req, res) => {
 
 // DELETE /:id/mercadopago: desvincular. No revoca el token en MP (eso lo hace
 // el dueño desde su propia cuenta); solo lo borramos de nuestro lado.
-router.delete('/:id/mercadopago', requireAuth, requireClubManage, async (req, res, next) => {
+router.delete('/:id/mercadopago', requireAuth, requireClubOwner, async (req, res, next) => {
   try {
     const sql = getDb();
     await sql`
@@ -1489,20 +1499,23 @@ router.get('/:id/bookings/manage', requireAuth, requireClubBookingManage, async 
     const from = isValidDateStr(req.query.from) ? req.query.from : addDaysStr(todayStr(), -7);
     const to   = isValidDateStr(req.query.to)   ? req.query.to   : addDaysStr(todayStr(), 60);
     const sql = getDb();
-    const bookings = await sql`
+    const [bookings, overlaps] = await Promise.all([sql`
       SELECT b.id, b.group_id, b.court_id, c.name AS court_name, b.date, b.start_time,
              b.duration_minutes, b.price, b.status, b.guest_name, b.guest_contact, b.user_id,
              u.username AS user_username,
              b.decision_reason, b.decided_at, b.created_at,
-             b.payment_status, b.mp_preference_id, b.mp_payment_id
+             b.payment_status, b.mp_preference_id, b.mp_payment_id,
+             cu.name AS created_by_name, du.name AS decided_by_name
       FROM bookings b
       LEFT JOIN club_courts c ON c.id = b.court_id
       LEFT JOIN users u ON u.id = b.user_id
+      LEFT JOIN users cu ON cu.id = b.created_by
+      LEFT JOIN users du ON du.id = b.decided_by
       WHERE b.club_id = ${req.params.id} AND b.date >= ${from} AND b.date <= ${to}
       ORDER BY b.date, b.start_time
-    `;
+    `,
     // Otras pendientes en el mismo turno: confirmar esta las rechaza
-    const overlaps = await sql`
+    sql`
       SELECT b.group_id AS group_id, COUNT(DISTINCT b2.group_id)::int AS other_pending_count
       FROM bookings b
       JOIN bookings b2
@@ -1515,7 +1528,7 @@ router.get('/:id/bookings/manage', requireAuth, requireClubBookingManage, async 
       WHERE b.club_id = ${req.params.id} AND b.status = 'pending'
         AND b.date >= ${from} AND b.date <= ${to}
       GROUP BY b.group_id
-    `;
+    `]);
     const overlapMap = new Map(overlaps.map((r) => [r.group_id, r.other_pending_count]));
     res.json(bookings.map((b) => ({ ...b, other_pending_count: overlapMap.get(b.group_id) ?? 0 })));
   } catch (err) { next(err); }
@@ -1551,17 +1564,17 @@ function minutesToTime(mins) {
 }
 
 // Inserta N filas con el mismo group_id de forma atómica; el status depende de quien llama
-async function insertBookingGroup({ clubId, slotMinutes, items, court_id, price, userId, guestName, guestContact, status }) {
+async function insertBookingGroup({ clubId, slotMinutes, items, court_id, price, userId, guestName, guestContact, status, createdBy = null }) {
   const groupId = uid();
   return withTransaction(async (client) => {
     const rows = [];
     for (const { date, start_time } of items) {
       const { rows: [row] } = await client.query(
         `INSERT INTO bookings
-           (id, group_id, club_id, court_id, user_id, guest_name, guest_contact, date, start_time, duration_minutes, price, status)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+           (id, group_id, club_id, court_id, user_id, guest_name, guest_contact, date, start_time, duration_minutes, price, status, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
          RETURNING id, group_id, club_id, court_id, date, start_time, duration_minutes, price, status, created_at`,
-        [uid(), groupId, clubId, court_id, userId, guestName, guestContact, date, start_time, slotMinutes, price, status],
+        [uid(), groupId, clubId, court_id, userId, guestName, guestContact, date, start_time, slotMinutes, price, status, createdBy],
       );
       rows.push(row);
     }
@@ -1768,6 +1781,7 @@ router.post('/:id/bookings/manual', requireAuth, requireClubBookingManage, async
         guestName: guest_name,
         guestContact: guest_contact,
         status: 'confirmed',
+        createdBy: req.user.id,
       });
       // El bloqueo manual rechaza las pending del mismo turno
       await cancelOverlappingPending({
@@ -1819,7 +1833,7 @@ router.patch('/:id/bookings/:groupId', requireAuth, requireClubBookingManage, as
     try {
       await sql`
         UPDATE bookings
-        SET status = ${status}, decision_reason = ${decision_reason}, decided_at = NOW()
+        SET status = ${status}, decision_reason = ${decision_reason}, decided_at = NOW(), decided_by = ${req.user.id}
         WHERE club_id = ${req.params.id} AND group_id = ${req.params.groupId}
       `;
     } catch (e) {

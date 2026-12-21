@@ -11,6 +11,7 @@
 // Las consultas van escritas enteras y no compuestas por fragmentos: el driver
 // HTTP de Neon parametriza todo lo que se interpola en el template, así que un
 // fragmento anidado viajaría como valor y no como SQL.
+import { clubAccess } from '../lib/clubStaff.js';
 import { getDb } from '../db.js';
 
 // runQuery(sql, resourceId, userId) debe devolver como mínimo
@@ -113,54 +114,37 @@ export const requirePairManage = makeManageGuard(
   `
 );
 
-// Clubes: gestiona el dueño verificado o cualquier admin (sin co-organizadores)
-export const requireClubManage = async (req, res, next) => {
+// Clubes: el dueño, el admin y los encargados con el permiso del área, en una sola consulta
+const clubGuard = (perm, adminOnlyWithoutOwner) => async (req, res, next) => {
   try {
     const userId = req.user?.id;
     if (!userId) return res.status(401).json({ error: 'No autenticado' });
-
-    const clubId = req.params.id ?? null;
-    if (!clubId) return res.status(404).json({ error: 'Club no encontrado' });
-
-    const sql = getDb();
-    const [ctx] = await sql`
-      SELECT c.id AS club_id, c.owner_id,
-             (c.owner_id = ${userId}) AS is_owner,
-             (u.role = 'admin')       AS is_admin
-      FROM clubs c
-      JOIN users u ON u.id = ${userId}
-      WHERE c.id = ${clubId}
-    `;
-    if (!ctx) return res.status(404).json({ error: 'Club no encontrado' });
-    if (!ctx.is_owner && !ctx.is_admin) return res.status(403).json({ error: 'Sin permiso' });
-
-    req.accessCtx = ctx;
-    next();
-  } catch (err) { next(err); }
-};
-
-// Reservas: el admin solo entra si el club no tiene dueño verificado
-export const requireClubBookingManage = async (req, res, next) => {
-  try {
-    const userId = req.user?.id;
-    if (!userId) return res.status(401).json({ error: 'No autenticado' });
-
     const clubId = req.params.id ?? null;
     if (!clubId) return res.status(404).json({ error: 'Club no encontrado' });
 
     const sql = getDb();
     const [ctx] = await sql`
       SELECT c.id AS club_id, c.owner_id, c.name,
-             (c.owner_id = ${userId})                        AS is_owner,
-             (u.role = 'admin' AND c.owner_id IS NULL)        AS is_admin_fallback
+             (c.owner_id = ${userId}) AS is_owner,
+             (u.role = 'admin' AND (${!adminOnlyWithoutOwner} OR c.owner_id IS NULL)) AS is_admin,
+             (SELECT cs.perms FROM club_staff cs WHERE cs.club_id = c.id AND cs.user_id = ${userId}) AS perms
       FROM clubs c
       JOIN users u ON u.id = ${userId}
       WHERE c.id = ${clubId}
     `;
     if (!ctx) return res.status(404).json({ error: 'Club no encontrado' });
-    if (!ctx.is_owner && !ctx.is_admin_fallback) return res.status(403).json({ error: 'Sin permiso' });
+    if (!clubAccess(ctx, perm)) return res.status(403).json({ error: 'Sin permiso' });
 
     req.accessCtx = ctx;
     next();
   } catch (err) { next(err); }
 };
+
+// Datos, canchas, precios, fotos y encargados
+export const requireClubManage = clubGuard('config', false);
+
+// Reservas: el admin solo gestiona las de clubes sin dueño
+export const requireClubBookingManage = clubGuard('reservas', true);
+
+// Mercado Pago del club: solo el dueño o un admin
+export const requireClubOwner = clubGuard(null, false);

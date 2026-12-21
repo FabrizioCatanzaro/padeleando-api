@@ -11,7 +11,7 @@ The **React frontend lives in a separate repo** (`c:\Users\Fabry\Programacion\pa
 ## Current Status (updated 2026-12-20)
 
 - **In progress: Clubes base** — branch `feat/clubes-base` (both repos), stage A of the plan Club (Project doc `claude/plan-club.md`). Province and locality on clubs, filters, the request with owner claim and the location review (see [Ubicación de clubes](#ubicación-de-clubes)). Schema tested on the Neon branch `clubes-base-dev`.
-- **In progress: Reservas v2** — branch `feat/reservas-v2` (both repos), stage B of the club plan (Project doc `claude/plan-club.md`). B1 done: price bands, courts without light and the light fee (see [Precios de reservas](#precios-de-reservas)).
+- **In progress: Reservas v2** — branch `feat/reservas-v2` (both repos), stage B of the club plan (Project doc `claude/plan-club.md`). B1 and B2 done: price bands, courts without light and the light fee (see [Precios de reservas](#precios-de-reservas)); club staff with permissions by area (see [Encargados de club](#encargados-de-club)).
 - **In progress: Panel de admin** — branch `feat/admin` (both repos). New admin endpoints, broadcast by segment, `users.last_seen_at` and `admin_actions` (see [Panel de admin](#panel-de-admin)). Plan: Project doc `claude/admin-plan.md`. Queries tested on the Neon branch `admin-dev`.
 - **In progress: Vista del torneo** — branch `feat/torneo-vista` (both repos), the seven stages done: the live match lives on the server (see [En vivo](#en-vivo)), and the tournament and public-view GETs answer in one round with the viewer seed (see [HTTP behavior](#http-behavior)). Plan: Project doc `claude/torneo-vista-plan.md`. Mockups: https://claude.ai/artifact/PV5BG3fPkNN1TXBDZyN9We. `matches.started_at` is already in production; the Neon branch `torneo-vista-dev` was deleted.
 - **In progress: Perfil de club** — branch `feat/club-perfil` (both repos), pending the real test. Services, email, floor color, gallery, follows, the Resumen data in `GET /clubs/:id/events` and bookings after midnight (see [Perfil de club](#perfil-de-club)). Schema tested on the Neon branch `club-perfil-dev`.
@@ -306,6 +306,14 @@ Route sizes are uneven on purpose: `groups.js` (~1.2k lines) and `tournaments.js
 - `PUT /api/clubs/:id/pricing` (`requireClubManage`) replaces the bands in the order received and `clubs.light_fee`. `GET /clubs/:id` returns `price_bands` and `light_fee`.
 - `club_courts.no_light_from`: a court without light can't be booked from that time until 6:00 (`isDark`). `POST /bookings` answers 400; the manual block doesn't check it.
 - `clubs.light_fee` is per hour and is added by hand when collecting at the club; it never enters the online price.
+
+### Encargados de club
+
+- `club_staff` (`perms` from `STAFF_PERMS`: `reservas`, `caja`, `stock`, `config`) and `club_staff_invitations` (user, email or link; tokens resolve and accept through `/api/invites/*` with `kind: 'club_staff'`). Routes in `routes/clubStaff.js`; pure rules in `lib/clubStaff.js`, with tests.
+- Guards (`middleware/access.js`) resolve owner, admin and the viewer's `perms` in one query: `requireClubManage` = `config`, `requireClubBookingManage` = `reservas` (admin only for clubs without owner), `requireClubOwner` = Mercado Pago.
+- Staff is free while `CLUB_PLAN_ENABLED` is false; after that, only with the owner's Club plan (`canHaveStaff`, 403 `plan_limit`). Removing the plan never removes staff.
+- `bookings.created_by` and `decided_by` record who blocked or decided a booking.
+- Notifications: `club_staff_invite` (body = club name, `staff_invite_status` joined on read) and `club_staff_joined` (entity = club, body = perms).
 
 ### HTTP behavior
 

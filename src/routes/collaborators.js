@@ -3,6 +3,7 @@ import { randomBytes, createHash } from 'crypto';
 import { getDb } from '../db.js';
 import { uid }   from '../uid.js';
 import { requireAuth } from '../middleware/auth.js';
+import { acceptInvite as acceptStaffInvite } from './clubStaff.js';
 
 const router = Router();
 
@@ -257,6 +258,15 @@ router.post('/invites/resolve', requireAuth, async (req, res, next) => {
     `;
     if (ci) return res.json({ kind: 'collaborator', group: { id: ci.group_id, name: ci.group_name }, from: { name: ci.from_name, username: ci.from_username } });
 
+    const [cs] = await sql`
+      SELECT i.perms, c.id AS club_id, c.name AS club_name, u.name AS from_name, u.username AS from_username
+      FROM   club_staff_invitations i
+      JOIN   clubs c ON c.id = i.club_id
+      JOIN   users u ON u.id = i.invited_by
+      WHERE  i.token_hash = ${hashToken(token)} AND i.status = 'pending'
+    `;
+    if (cs) return res.json({ kind: 'club_staff', club: { id: cs.club_id, name: cs.club_name }, perms: cs.perms, from: { name: cs.from_name, username: cs.from_username } });
+
     const [ot] = await sql`
       SELECT ot.id, g.id AS group_id, g.name AS group_name,
              u.name AS from_name, u.username AS from_username
@@ -304,6 +314,11 @@ router.post('/invites/resolve', requireAuth, async (req, res, next) => {
       FROM   ownership_transfers ot
       JOIN   groups g ON g.id = ot.group_id
       WHERE  ot.token_hash = ${hashToken(token)}
+      UNION ALL
+      SELECT c.name
+      FROM   club_staff_invitations i
+      JOIN   clubs c ON c.id = i.club_id
+      WHERE  i.token_hash = ${hashToken(token)}
       LIMIT  1
     `;
     if (usado) {
@@ -334,6 +349,17 @@ router.post('/invites/accept', requireAuth, async (req, res, next) => {
                 ON CONFLICT DO NOTHING`;
       await sql`UPDATE collaborator_invitations SET status = 'accepted' WHERE id = ${ci.id}`;
       return res.json({ kind: 'collaborator', group_id: ci.group_id });
+    }
+
+    // Encargado de club
+    const [cs] = await sql`
+      SELECT i.*, c.owner_id FROM club_staff_invitations i JOIN clubs c ON c.id = i.club_id
+      WHERE i.token_hash = ${hashToken(token)} AND i.status = 'pending'
+    `;
+    if (cs) {
+      if (cs.owner_id === req.user.id) return res.status(409).json({ error: 'Ya sos el dueño de este club' });
+      await acceptStaffInvite(sql, cs, req.user.id);
+      return res.json({ kind: 'club_staff', club_id: cs.club_id });
     }
 
     // Transferencia

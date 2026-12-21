@@ -42,6 +42,8 @@ router.get('/', requireAuth, async (req, res, next) => {
         tr.reject_reason AS registration_reason,
         ci.status  AS collab_status,
         ot.status  AS transfer_status,
+        csi.status  AS staff_invite_status,
+        csi.club_id AS staff_club_id,
         fm.date       AS friendly_date,
         fm.start_time AS friendly_time,
         fc.name       AS friendly_club_name
@@ -56,6 +58,7 @@ router.get('/', requireAuth, async (req, res, next) => {
       LEFT JOIN groups gtour ON gtour.id = tour.group_id
       LEFT JOIN collaborator_invitations ci ON n.type = 'collab_invite' AND ci.id = n.entity_id
       LEFT JOIN groups gci ON gci.id = ci.group_id
+      LEFT JOIN club_staff_invitations csi ON n.type = 'club_staff_invite' AND csi.id = n.entity_id
       LEFT JOIN ownership_transfers ot ON n.type = 'ownership_transfer' AND ot.id = n.entity_id
       LEFT JOIN groups got ON got.id = ot.group_id
       LEFT JOIN groups gor ON n.type = 'ownership_received' AND gor.id = n.entity_id
