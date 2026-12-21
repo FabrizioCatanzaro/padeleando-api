@@ -96,10 +96,11 @@ router.get('/overview', async (_req, res, next) => {
              WHERE s.status = 'pending' AND s.due_at <= NOW() AND s.amount > s.credit_applied) x) AS overdue
       `,
       sql.query(`
-        SELECT t.id, t.name, t.group_id, t.live_match, t.number_of_courts,
-               (SELECT COALESCE(json_agg(json_build_object('id', cc.id, 'name', cc.name)), '[]'::json)
-                FROM club_courts cc WHERE cc.club_id = t.club_id) AS courts
-        FROM tournaments t WHERE ${LIVE_SQL}
+        SELECT t.id, t.name, t.group_id, t.live_match, t.number_of_courts, t.club_id, c.courts AS club_courts, u.username AS owner_username,
+               (SELECT COALESCE(json_agg(json_build_object('id', cc.id, 'name', cc.name) ORDER BY cc.sort_order, cc.created_at), '[]'::json)
+                FROM club_courts cc WHERE cc.club_id = t.club_id AND cc.active) AS club_court_list
+        FROM tournaments t JOIN groups g ON g.id = t.group_id LEFT JOIN users u ON u.id = g.user_id LEFT JOIN clubs c ON c.id = t.club_id
+        WHERE ${LIVE_SQL}
       `),
       sql.query(`
         WITH mes AS (SELECT (date_trunc('month', NOW() AT TIME ZONE '${AR_TZ}') AT TIME ZONE '${AR_TZ}') AS desde)
@@ -149,8 +150,9 @@ router.get('/overview', async (_req, res, next) => {
       now: {
         in_progress: totals.in_progress, signup_open: totals.signup_open, open_friendlies: totals.open_friendlies,
         live: live.map((t) => ({
-          tournament_id: t.id, group_id: t.group_id, name: t.name, number_of_courts: t.number_of_courts,
-          courts: t.courts, entries: normalizeLive(t.live_match),
+          tournament_id: t.id, group_id: t.group_id, name: t.name, owner_username: t.owner_username,
+          courts: { club_id: t.club_id, club_courts: t.club_courts, number_of_courts: t.number_of_courts, club_court_list: t.club_court_list },
+          entries: normalizeLive(t.live_match),
         })),
       },
       plans: { ...totals.plans, expiring: totals.plans_expiring },
