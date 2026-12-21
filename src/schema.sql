@@ -1191,3 +1191,10 @@ CREATE TABLE IF NOT EXISTS club_fixed_turn_skips (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   PRIMARY KEY (turn_id, date)
 );
+
+-- Reservas v2 · avisos: agenda diaria, mail por reserva y recordatorio 24 h antes
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS booking_daily_mail BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS booking_mail_each  BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS agenda_sent_on     DATE;
+ALTER TABLE bookings ADD COLUMN IF NOT EXISTS reminder_sent_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS idx_bookings_reminder ON bookings(date) WHERE status = 'confirmed' AND reminder_sent_at IS NULL AND user_id IS NOT NULL;

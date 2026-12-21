@@ -4,6 +4,7 @@ import { uid } from '../uid.js';
 import { requireAuth } from '../middleware/auth.js';
 import { refundOnCancel } from '../lib/bookingPolicy.js';
 import { refundBooking } from '../lib/bookingPayment.js';
+import { notifyBooking } from '../lib/bookingMail.js';
 import { arNow } from '../lib/friendlies.js';
 
 const router = Router();
@@ -102,6 +103,9 @@ router.patch('/mine/:groupId', requireAuth, async (req, res, next) => {
     } catch (notifyErr) {
       console.error('No se pudo notificar la cancelación del jugador:', notifyErr.message);
     }
+
+    void notifyBooking(sql, 'cancelled_player', req.params.groupId);
+    void notifyBooking(sql, 'club_cancelled', req.params.groupId, { kept: policy.kept });
 
     res.json({
       group_id: req.params.groupId, status: 'rejected', decision_reason,

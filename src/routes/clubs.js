@@ -24,6 +24,7 @@ import { STAFF_PERMS } from '../lib/clubStaff.js';
 import { payConfig, payOptions, bookingPlan, cancelUntil, refundOnCancel, parsePayConfig } from '../lib/bookingPolicy.js';
 import { createBookingCheckout, holdUntilFrom, expireHolds, refundBooking } from '../lib/bookingPayment.js';
 import { fixedRows, fixedConflict } from '../lib/fixedTurns.js';
+import { notifyBooking } from '../lib/bookingMail.js';
 import { loadFixedTurns } from './fixedTurns.js';
 import { bookingPrice, isDark, parseBands, parseLightFee, parseNoLightFrom } from '../lib/bookingPrice.js';
 import { sendClubDecisionMail } from '../lib/clubRequestMail.js';
@@ -535,7 +536,7 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
         c.amenities, c.amenities_other, c.contact_email,
         c.province_id, c.province, c.department, c.locality, c.light_fee, c.booking_horizon_days,
         c.booking_auto_confirm, c.booking_pay_full, c.booking_pay_deposit, c.booking_deposit_type,
-        c.booking_deposit_value, c.booking_pay_club, c.booking_cancel_hours,
+        c.booking_deposit_value, c.booking_pay_club, c.booking_cancel_hours, c.booking_daily_mail, c.booking_mail_each,
         (c.owner_id IS NOT NULL)          AS has_owner,
         COALESCE(c.owner_id = ${viewerId}, false) AS is_owner,
         c.owner_visible,
@@ -901,6 +902,8 @@ router.put('/:id', requireAuth, requireClubManage, async (req, res, next) => {
         booking_deposit_type = CASE WHEN ${'booking_deposit_type' in pc}::boolean THEN ${pc.booking_deposit_type ?? null} ELSE booking_deposit_type END,
         booking_deposit_value = CASE WHEN ${'booking_deposit_value' in pc}::boolean THEN ${pc.booking_deposit_value ?? null}::numeric ELSE booking_deposit_value END,
         booking_cancel_hours = COALESCE(${pc.booking_cancel_hours ?? null}::int, booking_cancel_hours),
+        booking_daily_mail   = COALESCE(${pc.booking_daily_mail ?? null}::boolean, booking_daily_mail),
+        booking_mail_each    = COALESCE(${pc.booking_mail_each ?? null}::boolean, booking_mail_each),
         province_id      = CASE WHEN ${!!adminLoc}::boolean THEN ${sentLoc?.province_id ?? null} ELSE province_id END,
         province         = CASE WHEN ${!!adminLoc}::boolean THEN ${sentLoc?.province ?? null} ELSE province END,
         department       = CASE WHEN ${!!adminLoc}::boolean THEN ${sentLoc?.department ?? null} ELSE department END,
@@ -1490,6 +1493,7 @@ async function applyBookingPayment(sql, groupId, payment) {
       WHERE group_id = ${groupId}
     `;
     await refundBooking(sql, { groupId, token: first.mp_access_token, paymentId, amount, total: amount });
+    void notifyBooking(sql, 'rejected', groupId);
     if (first.user_id) {
       await sql`
         INSERT INTO notifications (id, user_id, type, entity_id, body)
@@ -1504,6 +1508,8 @@ async function applyBookingPayment(sql, groupId, payment) {
   const what = first.pay_mode === 'deposit' ? 'la seña de un turno' : 'un turno';
   await notifyBookingManagers(sql, club, first.user_id,
     `${first.guest_name} pagó ${what}${first.court_name ? ` en ${first.court_name}` : ''} para el ${bookingWhen(rows, first.slot_minutes)}.`);
+  void notifyBooking(sql, 'paid', groupId);
+  void notifyBooking(sql, 'club_new', groupId);
 }
 
 // Reservas: pending no bloquea, solo confirmed; la duración sale de clubs.slot_minutes, no del body
@@ -1694,6 +1700,7 @@ async function cancelOverlappingPending({ sql, clubId, confirmedRows, excludeGro
         console.error('No se pudo notificar la cancelación en cascada:', notifyErr.message);
       }
     }
+    for (const g of groupIds) void notifyBooking(sql, 'rejected', g);
     return groupIds;
   } catch (err) {
     console.error('No se pudo cancelar reservas superpuestas:', err.message);
@@ -1807,6 +1814,8 @@ router.post('/:id/bookings', optionalAuth, async (req, res, next) => {
       const verb = plan.status === 'confirmed' ? 'reservó' : 'pidió';
       await notifyBookingManagers(sql, club, req.user?.id ?? null,
         `${guest_name} ${verb} un turno${court_name ? ` en ${court_name}` : ''} para el ${bookingWhen(items, club.slot_minutes)}. Paga en el club.`);
+      void notifyBooking(sql, plan.status === 'confirmed' ? 'confirmed' : 'requested', groupId);
+      void notifyBooking(sql, 'club_new', groupId);
     }
 
     res.status(201).json({ bookings, checkout_url, status: plan.status, hold_until: holdUntil });
@@ -1945,6 +1954,7 @@ router.patch('/:id/bookings/:groupId', requireAuth, requireClubBookingManage, as
     const refund = status === 'rejected' && paid > 0
       ? await refundBooking(sql, { groupId: req.params.groupId, token: club?.mp_access_token, paymentId: rows[0].mp_payment_id, amount: paid, total: paid })
       : null;
+    void notifyBooking(sql, status === 'confirmed' ? 'confirmed' : currentStatus === 'confirmed' ? 'cancelled_club' : 'rejected', req.params.groupId);
 
     // Avisar a quien reservó solo si tenía cuenta
     const userId = rows[0].user_id;

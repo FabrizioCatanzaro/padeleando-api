@@ -1,0 +1,19 @@
+name: Avisos de reservas
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Llamar al cron de reservas
+        env:
+          API_URL: ${{ vars.API_URL || 'https://padeleando-api.onrender.com' }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          curl --fail-with-body --silent --show-error --retry 3 --retry-delay 20 --max-time 90 \
+            -X POST "$API_URL/api/cron/bookings" -H "x-cron-secret: $CRON_SECRET"

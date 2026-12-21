@@ -68,7 +68,7 @@ export function refundOnCancel({ by, paid, deposit, cancelUntil: until, now = ne
 /** Valida la configuración de cobro que manda el dueño; solo toca lo que llega. */
 export function parsePayConfig(body = {}) {
   const out = {};
-  for (const k of ['booking_auto_confirm', 'booking_pay_full', 'booking_pay_deposit', 'booking_pay_club']) {
+  for (const k of ['booking_auto_confirm', 'booking_pay_full', 'booking_pay_deposit', 'booking_pay_club', 'booking_daily_mail', 'booking_mail_each']) {
     if (k in body) {
       if (typeof body[k] !== 'boolean') return { error: 'Configuración de reservas inválida' };
       out[k] = body[k];

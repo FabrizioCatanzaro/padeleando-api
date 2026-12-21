@@ -11,7 +11,7 @@ The **React frontend lives in a separate repo** (`c:\Users\Fabry\Programacion\pa
 ## Current Status (updated 2026-12-20)
 
 - **In progress: Clubes base** — branch `feat/clubes-base` (both repos), stage A of the plan Club (Project doc `claude/plan-club.md`). Province and locality on clubs, filters, the request with owner claim and the location review (see [Ubicación de clubes](#ubicación-de-clubes)). Schema tested on the Neon branch `clubes-base-dev`.
-- **In progress: Reservas v2** — branch `feat/reservas-v2` (both repos), stage B of the club plan (Project doc `claude/plan-club.md`). B1 and B2 done: price bands, courts without light and the light fee (see [Precios de reservas](#precios-de-reservas)); club staff with permissions by area (see [Encargados de club](#encargados-de-club)). B3 done: online full payment, deposit or pay at the club, 10-min hold, cancellation deadline and refunds (see [Cobro de reservas](#cobro-de-reservas)). B4 done: weekly fixed turns (see [Turnos fijos](#turnos-fijos)).
+- **In progress: Reservas v2** — branch `feat/reservas-v2` (both repos), stage B of the club plan (Project doc `claude/plan-club.md`). B1 and B2 done: price bands, courts without light and the light fee (see [Precios de reservas](#precios-de-reservas)); club staff with permissions by area (see [Encargados de club](#encargados-de-club)). B3 done: online full payment, deposit or pay at the club, 10-min hold, cancellation deadline and refunds (see [Cobro de reservas](#cobro-de-reservas)). B4 done: weekly fixed turns (see [Turnos fijos](#turnos-fijos)). B5 done: booking mails, 24 h reminder and daily agenda (see [Avisos de reservas](#avisos-de-reservas)).
 - **In progress: Panel de admin** — branch `feat/admin` (both repos). New admin endpoints, broadcast by segment, `users.last_seen_at` and `admin_actions` (see [Panel de admin](#panel-de-admin)). Plan: Project doc `claude/admin-plan.md`. Queries tested on the Neon branch `admin-dev`.
 - **In progress: Vista del torneo** — branch `feat/torneo-vista` (both repos), the seven stages done: the live match lives on the server (see [En vivo](#en-vivo)), and the tournament and public-view GETs answer in one round with the viewer seed (see [HTTP behavior](#http-behavior)). Plan: Project doc `claude/torneo-vista-plan.md`. Mockups: https://claude.ai/artifact/PV5BG3fPkNN1TXBDZyN9We. `matches.started_at` is already in production; the Neon branch `torneo-vista-dev` was deleted.
 - **In progress: Perfil de club** — branch `feat/club-perfil` (both repos), pending the real test. Services, email, floor color, gallery, follows, the Resumen data in `GET /clubs/:id/events` and bookings after midnight (see [Perfil de club](#perfil-de-club)). Schema tested on the Neon branch `club-perfil-dev`.
@@ -78,6 +78,7 @@ There is **no linter** in this repo. `npm test` runs the unit tests in `test/` (
 | `RESEND_API_KEY` / `MAIL_FROM` | Outbound email |
 | `RESEND_WEBHOOK_SECRET` / `INBOUND_FORWARD_TO` / `INBOUND_FORWARD_FROM` | Inbound email webhook (`/api/emails/webhook`) |
 | `SURVEY_URL` | Link in the account-deletion goodbye email (falls back to `FRONTEND_URL`) |
+| `CRON_SECRET` | Shared secret for `POST /api/cron/bookings` (header `x-cron-secret`); also a GitHub Actions secret |
 | `CLOUDINARY_CLOUD_NAME` / `CLOUDINARY_API_KEY` / `CLOUDINARY_API_SECRET` | Image uploads |
 | `MP_ACCESS_TOKEN` | Mercado Pago — platform's own token (subscriptions, and reading payments made through connected clubs) |
 | `MP_CLIENT_ID` / `MP_CLIENT_SECRET` | Mercado Pago Application (OAuth Connect), for clubs linking their own MP account |
@@ -331,6 +332,13 @@ Route sizes are uneven on purpose: `groups.js` (~1.2k lines) and `tournaments.js
 - `routes/fixedTurns.js`: `GET/POST /clubs/:id/fixed-turns` (`preview: true` returns the next dates and the bookings they clash with; creating needs every clash in `skip_dates`; two fixed turns can't overlap), `PATCH .../:turnId` (client, court, day, time or end date; same `preview`/`skip_dates` flow; a started turn changes from today and a new weekday drops its future exceptions), `POST .../:turnId/dates/:date` (`skip`, `release`, `restore`), `DELETE .../:turnId` (ends it yesterday, or deletes it if it hadn't started). Player: `GET /api/bookings/fixed`, `POST`/`DELETE /api/bookings/fixed/:turnId/absence`.
 - `loadFixedTurns` (one query) feeds the public `GET /clubs/:id/bookings`, which appends virtual `confirmed` rows with `fixed: true`, and the conflict check of `POST /bookings` and the manual block (409).
 - Fixed turns are paid at the club, never online. Notifications: `fixed_turn_created` and `fixed_turn_absence` (owner and `reservas` staff).
+
+### Avisos de reservas
+
+- `lib/bookingMail.js`: pure texts (`bookingMailContent`, `agendaContent`, tested) and `notifyBooking(sql, event, groupId, extra)`, which never throws and is called without awaiting. Channels live in `CHANNELS` (mail only today; WhatsApp goes there). Templates `emails/BookingNotice.jsx` and `emails/ClubAgenda.jsx`.
+- Player events (only accounts with an email): `requested`, `confirmed`, `paid`, `rejected`, `cancelled_club`, `cancelled_player`, `reminder`. Club events `club_new` and `club_cancelled` go to the owner and `reservas` staff only with `clubs.booking_mail_each` (off by default).
+- `POST /api/cron/bookings` (header `x-cron-secret` = `CRON_SECRET`, `routes/cron.js`) expires holds, sends the 24 h reminders (`bookings.reminder_sent_at`; never for a booking made less than 24 h before) and, from 20:00 Argentina time, tomorrow's agenda once per club and day (`clubs.agenda_sent_on`, `clubs.booking_daily_mail`, fixed turns included; nothing is sent for an empty day). Rows are claimed with the same UPDATE that marks them, so overlapping runs don't repeat mails.
+- `.github/workflows/booking-cron.yml` calls it every 15 minutes. It needs the `CRON_SECRET` secret in the repo (and optionally the `API_URL` variable).
 
 ### HTTP behavior
 

@@ -22,6 +22,7 @@ import registrationsRouter from './routes/registrations.js';
 import collaboratorsRouter  from './routes/collaborators.js';
 import clubStaffRouter from './routes/clubStaff.js';
 import fixedTurnsRouter from './routes/fixedTurns.js';
+import cronRouter from './routes/cron.js';
 import subscriptionsRouter  from './routes/subscriptions.js';
 import photosRouter         from './routes/photos.js';
 import adminRouter          from './routes/admin.js';
@@ -168,6 +169,7 @@ app.use('/api/friendlies',    friendliesRouter);
 app.use('/api/me',            meRouter);
 app.use('/api/padeleros',     padelerosRouter);
 // Rutas de co-organizadores y transferencia (paths absolutos: /groups/:id/..., /invites/...)
+app.use('/api/cron',          cronRouter);
 app.use('/api',               clubStaffRouter);
 app.use('/api',               fixedTurnsRouter);
 app.use('/api',               collaboratorsRouter);
