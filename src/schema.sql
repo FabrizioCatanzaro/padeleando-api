@@ -1198,3 +1198,7 @@ ALTER TABLE clubs ADD COLUMN IF NOT EXISTS booking_mail_each  BOOLEAN NOT NULL D
 ALTER TABLE clubs ADD COLUMN IF NOT EXISTS agenda_sent_on     DATE;
 ALTER TABLE bookings ADD COLUMN IF NOT EXISTS reminder_sent_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS idx_bookings_reminder ON bookings(date) WHERE status = 'confirmed' AND reminder_sent_at IS NULL AND user_id IS NOT NULL;
+
+-- Reservas v2 · el jugador puede dejar de recibir los mails de sus reservas o el recordatorio
+ALTER TABLE users ADD COLUMN IF NOT EXISTS mail_bookings  BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS mail_reminders BOOLEAN NOT NULL DEFAULT true;

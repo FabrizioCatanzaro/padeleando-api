@@ -1,4 +1,4 @@
-import { Text } from 'react-email';
+import { Link, Text } from 'react-email';
 import Layout from './Layout.jsx';
 import { Callout, Cta, Eyebrow, Note, Title } from './parts.jsx';
 import { color, font, text } from './theme.js';
@@ -16,6 +16,7 @@ export default function BookingNotice({
   detail = 'Pagado por la app $40.000',
   note = '¿No podés ir? Cancelá desde la app así el club puede ofrecer el turno.',
   url = 'https://padeleando.ar',
+  unsubscribeUrl = null,
 }) {
   const t = TONE[tone] ?? color.brand;
   return (
@@ -32,10 +33,16 @@ export default function BookingNotice({
 
       <Cta href={url} style={{ margin: '0 0 20px' }}>{to === 'club' ? 'Ver las reservas' : 'Ver mi reserva'}</Cta>
       {note ? <Note>{note}</Note> : null}
+      {unsubscribeUrl ? (
+        <Text style={unsub}>
+          ¿No querés recibir estos mails? <Link href={unsubscribeUrl} style={{ color: color.muted }}>Desactivalos</Link>.
+        </Text>
+      ) : null}
     </Layout>
   );
 }
 
+const unsub = { color: color.muted, fontFamily: font.body, fontSize: '12px', lineHeight: '18px', margin: '16px 0 0' };
 const kicker = {
   color: color.muted, fontFamily: font.display, fontSize: '10px', lineHeight: '14px',
   fontWeight: 700, letterSpacing: '2px', textTransform: 'uppercase', margin: '0 0 6px',

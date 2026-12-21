@@ -208,7 +208,7 @@ const sessionUser = (row) => Object.fromEntries(SESSION_FIELDS.map((k) => [k, ro
 const PROFILE_COLUMNS = `id, email, email_verified_at, name, first_name, last_name, username, username_changed_at,
   avatar_url, role, created_at, onboarding_role, category, level_score, advanced_stats_public,
   nationality, birth_date, gender, doc_type, doc_number, whatsapp, whatsapp_public,
-  instagram, twitter, facebook, website, hand, side,
+  instagram, twitter, facebook, website, hand, side, mail_bookings, mail_reminders,
   country, province, locality, street, street_number, postal_code, emergency_contacts,
   (password_hash IS NOT NULL) AS has_password, (google_id IS NOT NULL) AS has_google, google_email`;
 

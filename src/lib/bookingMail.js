@@ -1,5 +1,6 @@
 // Avisos de reservas: textos puros y envío por canal. Hoy solo mail; WhatsApp se suma como otro canal.
 // Resend y las plantillas se cargan al enviar: los tests no los necesitan.
+import { unsubscribeUrl } from './mailUnsubscribe.js';
 
 const DIAS = ['Dom', 'Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb'];
 const pesos = (n) => `$${Math.round(Number(n)).toLocaleString('es-AR')}`;
@@ -94,7 +95,8 @@ async function mailChannel(messages) {
   const from = process.env.MAIL_FROM || 'Padeleando <onboarding@resend.dev>';
   await Promise.all(messages.map((m) => resend.emails.send({
     from, to: m.email, subject: m.content.subject,
-    react: createElement(m.kind === 'agenda' ? Agenda : Notice, { ...m.content, name: m.name }),
+    react: createElement(m.kind === 'agenda' ? Agenda : Notice, { ...m.content, name: m.name, unsubscribeUrl: m.unsubscribe ?? null }),
+    ...(m.unsubscribe && { headers: { 'List-Unsubscribe': `<${m.unsubscribe}>`, 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' } }),
   }).catch((e) => console.error('mail de reserva a', m.email, e?.message ?? e))));
 }
 
@@ -106,7 +108,8 @@ export async function loadBookingGroup(sql, groupId) {
   const rows = await sql`
     SELECT b.date, to_char(b.start_time, 'HH24:MI') AS start, b.duration_minutes, b.status, b.price, b.pay_mode, b.amount_paid,
            b.balance_amount, b.cancel_until, b.refund_amount, b.refund_status, b.decision_reason, b.guest_name, b.user_id,
-           c.id AS club_id, c.name AS club, c.owner_id, c.booking_mail_each, cc.name AS court, u.name AS user_name, u.email
+           c.id AS club_id, c.name AS club, c.owner_id, c.booking_mail_each, cc.name AS court, u.name AS user_name, u.email,
+           u.mail_bookings, u.mail_reminders
     FROM bookings b JOIN clubs c ON c.id = b.club_id LEFT JOIN club_courts cc ON cc.id = b.court_id LEFT JOIN users u ON u.id = b.user_id
     WHERE b.group_id = ${groupId} ORDER BY b.date, b.start_time
   `;
@@ -132,7 +135,9 @@ export async function notifyBooking(sql, event, groupId, extra = {}) {
     const content = bookingMailContent(event, { ...g, ...extra }, { url: `${front}/club/${g.club_id}?tab=${isClub ? 'gestion' : 'reservar'}` });
     if (!content) return;
     if (!isClub) {
-      if (g.email) await dispatch([{ email: g.email, name: g.user_name, content }]);
+      const kind = event === 'reminder' ? 'reminders' : 'bookings';
+      const wants = kind === 'reminders' ? g.mail_reminders !== false : g.mail_bookings !== false;
+      if (g.email && wants) await dispatch([{ email: g.email, name: g.user_name, content, unsubscribe: unsubscribeUrl(g.user_id, kind) }]);
       return;
     }
     if (!g.booking_mail_each) return;

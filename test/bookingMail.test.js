@@ -38,3 +38,15 @@ test('agenda ordenada por hora y cancha', () => {
   assert.equal(a.title, 'Mañana, martes 22/12');
   assert.deepEqual(a.items.map((i) => i.who), ['A', 'B']);
 });
+
+test('link de baja firmado: solo apaga el tipo pedido', async () => {
+  process.env.JWT_SECRET = 'test-secret';
+  process.env.API_PUBLIC_URL = 'https://api.test';
+  const { unsubscribeUrl, readUnsubscribe } = await import('../src/lib/mailUnsubscribe.js');
+  const url = unsubscribeUrl('u1', 'reminders');
+  assert.match(url, /^https:\/\/api\.test\/api\/mail\/unsubscribe\?t=/);
+  const t = decodeURIComponent(url.split('t=')[1]);
+  assert.deepEqual(readUnsubscribe(t), { userId: 'u1', kind: 'reminders', column: 'mail_reminders' });
+  assert.equal(readUnsubscribe('basura'), null);
+  assert.equal(unsubscribeUrl('u1', 'otro'), null);
+});

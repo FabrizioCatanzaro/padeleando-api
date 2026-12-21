@@ -169,3 +169,8 @@ test('zona del perfil: sólo Argentina, sin la dirección', async () => {
   assert.equal(profileZone({ country: 'AR' }), null);
   assert.equal(profileZone(null), null);
 });
+
+test('preferencias de mails de reservas: booleanas', () => {
+  assert.deepEqual(parseProfileUpdate({ mail_bookings: false, mail_reminders: true }), { mail_bookings: false, mail_reminders: true });
+  assert.throws(() => parseProfileUpdate({ mail_bookings: 'no' }));
+});
