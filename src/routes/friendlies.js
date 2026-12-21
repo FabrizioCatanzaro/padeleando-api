@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { randomBytes } from 'node:crypto';
 import { getDb } from '../db.js';
+import { parseLocationFilter } from '../lib/clubLocation.js';
 import { uid } from '../uid.js';
 import { requireAuth, optionalAuth } from '../middleware/auth.js';
 import {
@@ -195,7 +196,7 @@ router.get('/', optionalAuth, async (req, res, next) => {
     const clubId = typeof req.query.club_id === 'string' ? req.query.club_id : null;
     const clubName = typeof req.query.club === 'string' && req.query.club.trim()
       ? `%${req.query.club.trim().slice(0, 60).replace(/[\\%_]/g, (c) => `\\${c}`)}%` : null;
-    const locality = typeof req.query.locality === 'string' && req.query.locality.trim() ? req.query.locality.trim() : null;
+    const place = parseLocationFilter(req.query);
     const from = isDay(req.query.from) ? req.query.from : null;
     const to = isDay(req.query.to) ? req.query.to : null;
     const distance = near ? distanceSql(lat, lon) : q`NULL::float8`;
@@ -204,7 +205,8 @@ router.get('/', optionalAuth, async (req, res, next) => {
       ${FROM_MATCH}
       WHERE ${OPEN_PUBLIC(now)}
         AND (${clubId}::text IS NULL OR fm.club_id = ${clubId}::text)
-        AND (${locality}::text IS NULL OR c.location_name ILIKE ${locality}::text)
+        AND (${place.province_id}::text IS NULL OR c.province_id = ${place.province_id}::text)
+        AND (${place.locality}::text IS NULL OR c.locality = ${place.locality}::text)
         AND (${clubName}::text IS NULL OR c.name ILIKE ${clubName}::text)
         AND (${from}::date IS NULL OR fm.date >= ${from}::date)
         AND (${to}::date IS NULL OR fm.date <= ${to}::date)
@@ -231,12 +233,12 @@ router.get('/localities', async (_req, res, next) => {
   try {
     const sql = getDb();
     const rows = await run(sql, q`
-      SELECT c.location_name AS locality, COUNT(*)::int AS count
+      SELECT c.province_id, c.province, c.locality, COUNT(*)::int AS count
       FROM friendly_matches fm
       JOIN clubs c ON c.id = fm.club_id
-      WHERE ${OPEN_PUBLIC(arNow())} AND c.location_name IS NOT NULL AND c.location_name <> ''
-      GROUP BY c.location_name
-      ORDER BY c.location_name`);
+      WHERE ${OPEN_PUBLIC(arNow())} AND c.locality IS NOT NULL
+      GROUP BY c.province_id, c.province, c.locality
+      ORDER BY c.province, c.locality`);
     res.json(rows);
   } catch (err) { next(err); }
 });

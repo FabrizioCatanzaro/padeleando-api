@@ -4,12 +4,12 @@ import { MercadoPagoConfig, Preference, Payment } from 'mercadopago';
 import { getDb, withTransaction } from '../db.js';
 import { uid }    from '../uid.js';
 import { requireAuth, requireAdmin, optionalAuth } from '../middleware/auth.js';
-import { requireClubManage, requireClubBookingManage } from '../middleware/access.js';
+import { requireClubManage, requireClubBookingManage, requireClubOwner } from '../middleware/access.js';
 import { uploadClubPhoto, uploadClubHeader, uploadClubClaimPhotos } from '../middleware/upload.js';
 import { uploadBuffer, deleteByPublicId } from '../lib/cloudinary.js';
 import { countBracketPlayed } from '../lib/profileStats.js';
 import { arNow } from '../lib/friendlies.js';
-import { expandBookingSlots, withinHorizon, addDaysStr, hasStarted } from '../lib/bookingSlots.js';
+import { expandBookingSlots, withinHorizon, addDaysStr, hasStarted, parseBookingHorizon, DEFAULT_BOOKING_HORIZON } from '../lib/bookingSlots.js';
 import { parseClubExtras, parseCourtExtras, COURT_WALL_TYPES, clubPhotoLimit } from '../lib/clubProfile.js';
 
 const CLUB_PLANS = plansWith('club');
@@ -19,6 +19,16 @@ import { listOpenFriendlies } from './friendlies.js';
 import { CLUB_PLAN_ENABLED, plansWith } from '../lib/planCatalog.js';
 import { saveUserMp, exchangeCode, backWithResult } from '../lib/mpAccount.js';
 import { releasePendingLinks } from '../lib/registrationPayment.js';
+import { parseClubLocation, parseLocationFilter, hasLocation } from '../lib/clubLocation.js';
+import { STAFF_PERMS } from '../lib/clubStaff.js';
+import { payConfig, payOptions, bookingPlan, cancelUntil, refundOnCancel, parsePayConfig } from '../lib/bookingPolicy.js';
+import { createBookingCheckout, holdUntilFrom, expireHolds, refundBooking } from '../lib/bookingPayment.js';
+import { fixedRows, fixedConflict } from '../lib/fixedTurns.js';
+import { notifyBooking } from '../lib/bookingMail.js';
+import { loadFixedTurns } from './fixedTurns.js';
+import { bookingPrice, isDark, parseBands, parseCourtPrices, parseLightFee, parseNoLightFrom } from '../lib/bookingPrice.js';
+import { sendClubDecisionMail } from '../lib/clubRequestMail.js';
+import { requestBody, parseOwnerClaim, claimPhotos, SIMILAR_CLUB_METERS, RELATIONSHIP_LABEL } from '../lib/clubRequest.js';
 
 const router = Router();
 
@@ -86,12 +96,15 @@ router.get('/', async (req, res, next) => {
     const pat   = q ? `%${q}%` : null;
 
     const stats = req.query.stats === '1';
+    const place = parseLocationFilter(req.query);
     const [clubs, extra] = await Promise.all([
       sql`
         SELECT id, name, photo_url, social_links, contact_phone, contact_whatsapp,
-        location_name, lat, lon, courts, schedule, created_at
+        location_name, lat, lon, courts, schedule, created_at, province_id, province, locality
         FROM clubs
-        WHERE ${pat}::text IS NULL OR name ILIKE ${pat} OR location_name ILIKE ${pat}
+        WHERE (${pat}::text IS NULL OR name ILIKE ${pat} OR location_name ILIKE ${pat} OR locality ILIKE ${pat})
+          AND (${place.province_id}::text IS NULL OR province_id = ${place.province_id}::text)
+          AND (${place.locality}::text IS NULL OR locality = ${place.locality}::text)
         ORDER BY name ASC
         LIMIT ${limit}
       `,
@@ -110,14 +123,22 @@ router.get('/requests', requireAuth, requireAdmin, async (req, res, next) => {
     const rows = await sql`
       SELECT
         r.id, r.name, r.proposed_data, r.previous_data, r.status, r.created_at, r.reviewed_at,
-        r.created_club_id, r.club_id, cl.name AS club_name, r.rejection_reason,
-        (SELECT json_build_object('id', c2.id, 'name', c2.name) FROM clubs c2
+        r.created_club_id, r.club_id, cl.name AS club_name, r.rejection_reason, r.owner_claim,
+        (SELECT json_build_object('id', c2.id, 'name', c2.name, 'distance_m', d.meters) FROM clubs c2
+         CROSS JOIN LATERAL (SELECT CASE WHEN c2.lat IS NULL OR (r.proposed_data->>'lat') IS NULL THEN NULL
+           ELSE ROUND(6371000 * acos(LEAST(1,
+             cos(radians((r.proposed_data->>'lat')::float8)) * cos(radians(c2.lat)) *
+             cos(radians(c2.lon) - radians((r.proposed_data->>'lon')::float8)) +
+             sin(radians((r.proposed_data->>'lat')::float8)) * sin(radians(c2.lat)))))::int END AS meters) d
          WHERE r.club_id IS NULL AND r.status = 'pending' AND c2.id IS DISTINCT FROM r.created_club_id
-           AND (c2.name ILIKE '%' || r.name || '%' OR r.name ILIKE '%' || c2.name || '%')
+           AND (c2.name ILIKE '%' || r.name || '%' OR r.name ILIKE '%' || c2.name || '%' OR d.meters <= ${SIMILAR_CLUB_METERS})
+         ORDER BY d.meters ASC NULLS LAST
          LIMIT 1) AS similar_club,
         CASE WHEN cl.id IS NOT NULL THEN jsonb_build_object(
           'name',             cl.name,
           'location_name',    cl.location_name,
+          'province',         cl.province,
+          'locality',         cl.locality,
           'contact_phone',    cl.contact_phone,
           'contact_whatsapp', cl.contact_whatsapp,
           'courts',           cl.courts,
@@ -140,30 +161,54 @@ router.get('/requests', requireAuth, requireAdmin, async (req, res, next) => {
 
 // ── POST /api/clubs/requests ─────────────────────────────────────────────────
 // Un usuario logueado solicita el alta de un club que no encuentra.
-router.post('/requests', requireAuth, async (req, res, next) => {
+router.post('/requests', requireAuth, uploadClubClaimPhotos, async (req, res, next) => {
   try {
-    const name = req.body?.name?.trim();
+    const body = requestBody(req.body);
+    const name = typeof body.name === 'string' ? body.name.trim() : '';
     if (!name)             return res.status(400).json({ error: 'El nombre del club es requerido' });
     if (name.length < 2)   return res.status(400).json({ error: 'El nombre del club debe tener más de 2 caracteres' });
     if (name.length > 80)  return res.status(400).json({ error: 'El nombre del club no puede superar los 80 caracteres' });
 
     const sql = getDb();
-    const clubId = req.body?.club_id ?? null;
+    const clubId = body.club_id ?? null;
+    const loc = parseClubLocation(body);
+    if (loc.error) return res.status(400).json({ error: loc.error });
+    if (!clubId) {
+      if (!Number.isFinite(Number(body.lat)) || !Number.isFinite(Number(body.lon)) || body.lat == null || body.lon == null)
+        return res.status(400).json({ error: 'Marcá la ubicación del club en el mapa' });
+      if (!hasLocation(loc.fields)) return res.status(400).json({ error: 'Elegí la provincia y la localidad del club' });
+    }
+    const owner = clubId ? { claim: null } : parseOwnerClaim(body);
+    if (owner.error) return res.status(400).json({ error: owner.error });
+    const photos = owner.claim ? claimPhotos(req.files) : null;
+    if (owner.claim && !photos)
+      return res.status(400).json({ error: 'Subí las 3 fotos: el frente del club, algo que te vincule y una red del club' });
     let previous = null;
     if (clubId) {
       const [existing] = await sql`
-        SELECT name, location_name, contact_phone, contact_whatsapp, courts, social_links, schedule
+        SELECT name, location_name, province, locality, contact_phone, contact_whatsapp, courts, social_links, schedule
         FROM clubs WHERE id = ${clubId}
       `;
       if (!existing) return res.status(404).json({ error: 'Club no encontrado' });
       previous = existing;
     }
-    const proposed = clubFields(req.body);
+    const proposed = { ...clubFields(body), ...loc.fields };
+    const requestId = uid();
+    let ownerClaim = null;
+    if (owner.claim) {
+      const folder = `padeliando/club-requests/${requestId}`;
+      const [frontUp, proofUp, socialUp] = await Promise.all([
+        uploadBuffer(photos.front.buffer,  { folder }),
+        uploadBuffer(photos.proof.buffer,  { folder }),
+        uploadBuffer(photos.social.buffer, { folder }),
+      ]);
+      ownerClaim = { ...owner.claim, photo_front_url: frontUp.secure_url, photo_proof_url: proofUp.secure_url, photo_social_url: socialUp.secure_url };
+    }
     const [request] = await sql`
-      INSERT INTO club_requests (id, requested_by, name, proposed_data, club_id, previous_data)
-      VALUES (${uid()}, ${req.user.id}, ${name}, ${JSON.stringify(proposed)}::jsonb, ${clubId},
-              ${previous ? JSON.stringify(previous) : null}::jsonb)
-      RETURNING id, name, proposed_data, status, created_at, club_id
+      INSERT INTO club_requests (id, requested_by, name, proposed_data, club_id, previous_data, owner_claim)
+      VALUES (${requestId}, ${req.user.id}, ${name}, ${JSON.stringify(proposed)}::jsonb, ${clubId},
+              ${previous ? JSON.stringify(previous) : null}::jsonb, ${ownerClaim ? JSON.stringify(ownerClaim) : null}::jsonb)
+      RETURNING id, name, proposed_data, status, created_at, club_id, (owner_claim IS NOT NULL) AS with_claim
     `;
 
     // Notificar a los admins (best-effort: no romper la solicitud si falla).
@@ -171,7 +216,7 @@ router.post('/requests', requireAuth, async (req, res, next) => {
       const admins = await sql`SELECT id FROM users WHERE role = 'admin'`;
       const body = clubId
         ? `solicitó cambios para el club "${name}"`
-        : `solicitó agregar el club "${name}"`;
+        : `solicitó agregar el club "${name}"${ownerClaim ? ' y reclamó ser el dueño' : ''}`;
       for (const admin of admins) {
         if (admin.id === req.user.id) continue;
         await sql`
@@ -221,12 +266,21 @@ router.patch('/requests/:id', requireAuth, requireAdmin, async (req, res, next) 
       } catch (notifyErr) {
         console.error('No se pudo notificar el rechazo de la solicitud de club:', notifyErr.message);
       }
+      if (!request.club_id) {
+        sendClubDecisionMail(sql, { userId: request.requested_by, kind: 'rejected', reason, clubName: request.name })
+          .catch((e) => console.error('mail de solicitud de club:', e.message));
+      }
 
       return res.json(updated);
     }
 
     // approve → aplicar los datos propuestos
     const f = clubFields(request.proposed_data ?? {});
+    const proposedLoc = parseClubLocation(request.proposed_data ?? {});
+    const ovLoc = parseClubLocation(req.body ?? {});
+    if (ovLoc.error) return res.status(400).json({ error: ovLoc.error });
+    const loc = hasLocation(ovLoc.fields) ? ovLoc.fields : (proposedLoc.fields ?? ovLoc.fields);
+    const assignOwner = Boolean(request.owner_claim) && req.body?.assign_owner === true;
 
     // Override de ubicación: si el admin reubicó el pin al aprobar, pisa lat/lon
     // (y la dirección) de la solicitud con las coordenadas verificadas.
@@ -252,7 +306,13 @@ router.patch('/requests/:id', requireAuth, requireAdmin, async (req, res, next) 
           lon              = ${f.lon},
           courts           = ${f.courts},
           slot_minutes     = ${f.slot_minutes},
-          schedule         = ${JSON.stringify(f.schedule)}::jsonb
+          schedule         = ${JSON.stringify(f.schedule)}::jsonb,
+          province_id      = COALESCE(${loc.province_id}, province_id),
+          province         = COALESCE(${loc.province}, province),
+          department       = CASE WHEN ${loc.province_id}::text IS NULL THEN department ELSE ${loc.department} END,
+          locality         = COALESCE(${loc.locality}, locality),
+          location_review  = CASE WHEN ${loc.province_id}::text IS NULL THEN location_review ELSE false END,
+          location_checked_at = CASE WHEN ${loc.province_id}::text IS NULL THEN location_checked_at ELSE NOW() END
         WHERE id = ${request.club_id}
         RETURNING id, name, photo_url, social_links, contact_phone, contact_whatsapp,
         location_name, lat, lon, courts, slot_minutes, schedule, created_at
@@ -263,15 +323,36 @@ router.patch('/requests/:id', requireAuth, requireAdmin, async (req, res, next) 
       [club] = await sql`
         INSERT INTO clubs (
           id, name, social_links, contact_phone, contact_whatsapp,
-          location_name, lat, lon, courts, schedule, slot_minutes
+          location_name, lat, lon, courts, schedule, slot_minutes,
+          province_id, province, department, locality, location_checked_at, owner_id
         ) VALUES (
           ${uid()}, ${request.name},
           ${JSON.stringify(f.social_links)}::jsonb, ${f.contact_phone}, ${f.contact_whatsapp},
-          ${f.location_name}, ${f.lat}, ${f.lon}, ${f.courts}, ${JSON.stringify(f.schedule)}::jsonb, ${f.slot_minutes}
+          ${f.location_name}, ${f.lat}, ${f.lon}, ${f.courts}, ${JSON.stringify(f.schedule)}::jsonb, ${f.slot_minutes},
+          ${loc.province_id}, ${loc.province}, ${loc.department}, ${loc.locality},
+          CASE WHEN ${loc.province_id}::text IS NULL THEN NULL ELSE NOW() END,
+          ${assignOwner ? request.requested_by : null}
         )
         RETURNING id, name, photo_url, social_links, contact_phone, contact_whatsapp,
-        location_name, lat, lon, courts, slot_minutes, schedule, created_at
+        location_name, lat, lon, courts, slot_minutes, schedule, created_at, province, locality, owner_id
       `;
+      if (request.owner_claim) {
+        const c = request.owner_claim;
+        const [requester] = await sql`SELECT name FROM users WHERE id = ${request.requested_by}`;
+        await sql`
+          INSERT INTO club_claims (
+            id, club_id, requested_by, full_name, phone, relationship, note,
+            photo_front_url, photo_proof_url, photo_social_url,
+            status, rejection_reason, reviewed_by, reviewed_at
+          ) VALUES (
+            ${uid()}, ${club.id}, ${request.requested_by}, ${requester?.name ?? request.name}, ${c.phone},
+            ${RELATIONSHIP_LABEL[c.relationship] ?? c.relationship}, ${c.note ?? null},
+            ${c.photo_front_url}, ${c.photo_proof_url}, ${c.photo_social_url},
+            ${assignOwner ? 'approved' : 'rejected'}, ${assignOwner ? null : 'Se aprobó el club sin dueño'},
+            ${req.user.id}, NOW()
+          )
+        `;
+      }
       // Backfill: categorías y torneos que esperaban este club quedan vinculados.
       await sql`
         UPDATE groups SET club_id = ${club.id}, pending_club_request_id = NULL
@@ -293,13 +374,22 @@ router.patch('/requests/:id', requireAuth, requireAdmin, async (req, res, next) 
     try {
       const body = request.club_id
         ? `Tus cambios para "${club.name}" fueron aprobados`
-        : `Tu club "${club.name}" fue aprobado y ya está en Padeleando`;
+        : assignOwner
+          ? `Tu club "${club.name}" fue aprobado y ya figurás como dueño`
+          : request.owner_claim
+            ? `Tu club "${club.name}" ya está en Padeleando. No pudimos verificar que seas el dueño: escribinos si querés reclamarlo de nuevo`
+            : `Tu club "${club.name}" fue aprobado y ya está en Padeleando`;
       await sql`
         INSERT INTO notifications (id, user_id, type, actor_id, entity_id, body)
         VALUES (${uid()}, ${request.requested_by}, 'club_request', ${req.user.id}, ${request.id}, ${body})
       `;
     } catch (notifyErr) {
       console.error('No se pudo notificar la aprobación de la solicitud de club:', notifyErr.message);
+    }
+    if (!request.club_id) {
+      const kind = assignOwner ? 'owner' : request.owner_claim ? 'unclaimed' : 'approved';
+      sendClubDecisionMail(sql, { userId: request.requested_by, kind, clubName: club.name, clubId: club.id })
+        .catch((e) => console.error('mail de solicitud de club:', e.message));
     }
 
     res.json({ status: 'approved', club });
@@ -400,7 +490,7 @@ router.get('/nearby', async (req, res, next) => {
     const sql = getDb();
     const stats = req.query.stats === '1';
     const [clubs, extra] = await Promise.all([sql`
-      SELECT c.id, c.name, c.photo_url, c.location_name, c.lat, c.lon, c.courts,
+      SELECT c.id, c.name, c.photo_url, c.location_name, c.lat, c.lon, c.courts, c.province, c.locality,
              ROUND(
                (6371 * acos(
                  LEAST(1, cos(radians(${lat})) * cos(radians(c.lat)) *
@@ -438,12 +528,15 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
     // ve también las deshabilitadas temporalmente, para poder reactivarlas).
     // Filtrar por gestión exacta requiere saber owner_id, que recién se sabe
     // con `club` resuelto -- se filtra en JS un poco más abajo.
-    const [[club], [agg], brackets, courtsList, [pendingBookings], photos, [follows]] = await Promise.all([
+    const [[club], [agg], brackets, courtsList, [pendingBookings], photos, [follows], priceBands, [staff]] = await Promise.all([
       sql`
         SELECT c.id, c.name, c.photo_url, c.header_url, c.social_links,
         c.contact_phone, c.contact_whatsapp,
         c.location_name, c.lat, c.lon, c.courts, c.slot_minutes, c.schedule, c.created_at,
         c.amenities, c.amenities_other, c.contact_email,
+        c.province_id, c.province, c.department, c.locality, c.light_fee, c.booking_horizon_days,
+        c.booking_auto_confirm, c.booking_pay_full, c.booking_pay_deposit, c.booking_deposit_type,
+        c.booking_deposit_value, c.booking_pay_club, c.booking_cancel_hours, c.booking_daily_mail, c.booking_mail_each,
         (c.owner_id IS NOT NULL)          AS has_owner,
         COALESCE(c.owner_id = ${viewerId}, false) AS is_owner,
         c.owner_visible,
@@ -491,7 +584,7 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
       `,
       // Trae TODAS las canchas acá (activas e inactivas): se filtran abajo.
       sql`
-        SELECT id, name, floor_type, wall_type, covered, lit, external_play, price_30, price_60, floor_color, description, active, sort_order
+        SELECT id, name, floor_type, wall_type, covered, lit, external_play, price_30, price_60, floor_color, description, no_light_from, active, sort_order
         FROM club_courts WHERE club_id = ${req.params.id}
         ORDER BY sort_order ASC, created_at ASC
       `,
@@ -502,15 +595,18 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
         SELECT COUNT(*)::int AS n, COALESCE(bool_or(user_id = ${viewerId}), false) AS mine
         FROM club_follows WHERE club_id = ${req.params.id}
       `,
+      bandsQuery(sql, req.params.id),
+      sql`SELECT perms FROM club_staff WHERE club_id = ${req.params.id} AND user_id = ${viewerId}`,
     ]);
 
     if (!club) return res.status(404).json({ error: 'Club no encontrado' });
 
     const bracketPlayed = brackets.reduce((n, r) => n + countBracketPlayed(r.bracket) + countBracketPlayed(r.bracket_plata), 0);
-    const isManager = req.user?.role === 'admin' || club.is_owner === true;
+    const perms = staff?.perms ?? [];
+    const isManager = req.user?.role === 'admin' || club.is_owner === true || perms.includes('config');
     const courts_list = isManager ? courtsList : courtsList.filter((c) => c.active);
     // Más estricto que isManager: el admin solo gestiona reservas de clubes sin dueño
-    const canManageBookings = club.is_owner === true || (req.user?.role === 'admin' && !club.has_owner);
+    const canManageBookings = club.is_owner === true || (req.user?.role === 'admin' && !club.has_owner) || perms.includes('reservas');
 
     const { owner_has_club_plan, ...publicClub } = club;
     res.json({
@@ -520,6 +616,9 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
       followers_count: follows?.n ?? 0,
       is_following: !!follows?.mine,
       courts_list,
+      price_bands: priceBands,
+      can_manage: isManager,
+      viewer_perms: club.is_owner ? STAFF_PERMS : perms,
       can_manage_bookings: canManageBookings,
       pending_bookings_count: canManageBookings ? (pendingBookings?.n ?? 0) : undefined,
       stats: {
@@ -709,17 +808,23 @@ router.post('/', requireAuth, requireAdmin, async (req, res, next) => {
 
     const sql = getDb();
     const f = clubFields(req.body);
+    const loc = parseClubLocation(req.body);
+    if (loc.error) return res.status(400).json({ error: loc.error });
+    const l = loc.fields;
     const [club] = await sql`
       INSERT INTO clubs (
         id, name, social_links, contact_phone, contact_whatsapp,
-        location_name, lat, lon, courts, schedule, slot_minutes
+        location_name, lat, lon, courts, schedule, slot_minutes,
+        province_id, province, department, locality, location_checked_at
       ) VALUES (
         ${uid()}, ${name},
         ${JSON.stringify(f.social_links)}::jsonb, ${f.contact_phone}, ${f.contact_whatsapp},
-        ${f.location_name}, ${f.lat}, ${f.lon}, ${f.courts}, ${JSON.stringify(f.schedule)}::jsonb, ${f.slot_minutes}
+        ${f.location_name}, ${f.lat}, ${f.lon}, ${f.courts}, ${JSON.stringify(f.schedule)}::jsonb, ${f.slot_minutes},
+        ${l.province_id}, ${l.province}, ${l.department}, ${l.locality},
+        CASE WHEN ${l.province_id}::text IS NULL THEN NULL ELSE NOW() END
       )
       RETURNING id, name, photo_url, social_links, contact_phone, contact_whatsapp,
-      location_name, lat, lon, courts, schedule, slot_minutes, created_at
+      location_name, lat, lon, courts, schedule, slot_minutes, created_at, province_id, province, department, locality
     `;
     res.status(201).json(club);
   } catch (err) { next(err); }
@@ -750,9 +855,17 @@ router.put('/:id', requireAuth, requireClubManage, async (req, res, next) => {
     const extras = parseClubExtras(req.body);
     if (extras.error) return res.status(400).json({ error: extras.error });
     const x = extras.fields;
+    const horizon = parseBookingHorizon(req.body?.booking_horizon_days);
+    if (horizon.error) return res.status(400).json({ error: horizon.error });
+    const payParsed = parsePayConfig(req.body);
+    if (payParsed.error) return res.status(400).json({ error: payParsed.error });
+    const pc = payParsed.fields;
+    const locParsed = parseClubLocation(req.body);
+    if (locParsed.error) return res.status(400).json({ error: locParsed.error });
+    const sentLoc = hasLocation(locParsed.fields) ? locParsed.fields : null;
 
     const [current] = await sql`
-      SELECT name, location_name, lat, lon FROM clubs WHERE id = ${req.params.id}
+      SELECT name, location_name, lat, lon, province_id, locality FROM clubs WHERE id = ${req.params.id}
     `;
     if (!current) return res.status(404).json({ error: 'Club no encontrado' });
 
@@ -760,8 +873,10 @@ router.put('/:id', requireAuth, requireClubManage, async (req, res, next) => {
       (name !== undefined && name !== current.name) ||
       f.location_name !== current.location_name ||
       f.lat !== current.lat ||
-      f.lon !== current.lon
+      f.lon !== current.lon ||
+      (sentLoc && (sentLoc.province_id !== current.province_id || sentLoc.locality !== current.locality))
     );
+    const adminLoc = isAdmin && sentLoc;
 
     const [club] = await sql`
       UPDATE clubs SET
@@ -778,11 +893,27 @@ router.put('/:id', requireAuth, requireClubManage, async (req, res, next) => {
         owner_visible    = COALESCE(${ownerVisible}::boolean, owner_visible),
         amenities        = CASE WHEN ${'amenities' in x}::boolean THEN ${x.amenities ?? []}::text[] ELSE amenities END,
         amenities_other  = CASE WHEN ${'amenities_other' in x}::boolean THEN ${x.amenities_other ?? null} ELSE amenities_other END,
-        contact_email    = CASE WHEN ${'contact_email' in x}::boolean THEN ${x.contact_email ?? null} ELSE contact_email END
+        contact_email    = CASE WHEN ${'contact_email' in x}::boolean THEN ${x.contact_email ?? null} ELSE contact_email END,
+        booking_horizon_days = COALESCE(${horizon.value ?? null}::int, booking_horizon_days),
+        booking_auto_confirm = COALESCE(${pc.booking_auto_confirm ?? null}::boolean, booking_auto_confirm),
+        booking_pay_full     = CASE WHEN ${'booking_pay_full' in pc}::boolean THEN ${pc.booking_pay_full ?? null}::boolean ELSE booking_pay_full END,
+        booking_pay_deposit  = COALESCE(${pc.booking_pay_deposit ?? null}::boolean, booking_pay_deposit),
+        booking_pay_club     = CASE WHEN ${'booking_pay_club' in pc}::boolean THEN ${pc.booking_pay_club ?? null}::boolean ELSE booking_pay_club END,
+        booking_deposit_type = CASE WHEN ${'booking_deposit_type' in pc}::boolean THEN ${pc.booking_deposit_type ?? null} ELSE booking_deposit_type END,
+        booking_deposit_value = CASE WHEN ${'booking_deposit_value' in pc}::boolean THEN ${pc.booking_deposit_value ?? null}::numeric ELSE booking_deposit_value END,
+        booking_cancel_hours = COALESCE(${pc.booking_cancel_hours ?? null}::int, booking_cancel_hours),
+        booking_daily_mail   = COALESCE(${pc.booking_daily_mail ?? null}::boolean, booking_daily_mail),
+        booking_mail_each    = COALESCE(${pc.booking_mail_each ?? null}::boolean, booking_mail_each),
+        province_id      = CASE WHEN ${!!adminLoc}::boolean THEN ${sentLoc?.province_id ?? null} ELSE province_id END,
+        province         = CASE WHEN ${!!adminLoc}::boolean THEN ${sentLoc?.province ?? null} ELSE province END,
+        department       = CASE WHEN ${!!adminLoc}::boolean THEN ${sentLoc?.department ?? null} ELSE department END,
+        locality         = CASE WHEN ${!!adminLoc}::boolean THEN ${sentLoc?.locality ?? null} ELSE locality END,
+        location_review  = CASE WHEN ${!!adminLoc}::boolean THEN false ELSE location_review END,
+        location_checked_at = CASE WHEN ${!!adminLoc}::boolean THEN NOW() ELSE location_checked_at END
       WHERE id = ${req.params.id}
       RETURNING id, name, photo_url, header_url, social_links, contact_phone, contact_whatsapp,
       location_name, lat, lon, courts, slot_minutes, schedule, owner_visible, created_at,
-      amenities, amenities_other, contact_email
+      amenities, amenities_other, contact_email, province_id, province, department, locality, booking_horizon_days
     `;
 
     let pendingIdentityRequestId = null;
@@ -798,6 +929,7 @@ router.put('/:id', requireAuth, requireClubManage, async (req, res, next) => {
         lon:              f.lon,
         courts:           club.courts,
         slot_minutes:     club.slot_minutes,
+        ...(sentLoc ?? {}),
       };
       const previous = {
         name:             current.name,
@@ -1038,20 +1170,83 @@ function courtFields(body = {}) {
   const price_60 = parsePrice(body.price_60);
   const extras = parseCourtExtras(body);
   if (extras.error) return { error: extras.error };
-  return { floor_type, wall_type, covered, lit, external_play, price_30, price_60, ...extras.fields };
+  const dark = parseNoLightFrom(body.no_light_from);
+  if (dark.error) return { error: dark.error };
+  const no_light_from = lit === true ? null : dark.value;
+  return { floor_type, wall_type, covered, lit, external_play, price_30, price_60, no_light_from, ...extras.fields };
 }
 
-// Total de turnos seguidos: bloques de 60 más un 30 suelto; si falta un precio se estima del otro
-function computeTotalPrice(price30, price60, slotCount) {
-  const p30 = price30 != null ? Number(price30) : null;
-  const p60 = price60 != null ? Number(price60) : null;
-  if (p30 == null && p60 == null) return null;
-  const unit30 = p30 ?? p60 / 2;
-  const unit60 = p60 ?? p30 * 2;
-  const blocks60 = Math.floor(slotCount / 2);
-  const extra30  = slotCount % 2;
-  return blocks60 * unit60 + extra30 * unit30;
+const bandsQuery = (sql, clubId) => sql`
+  SELECT id, days, to_char(start_time, 'HH24:MI') AS start_time, to_char(end_time, 'HH24:MI') AS end_time,
+         court_ids, price_30, price_60, with_light, sort_order
+  FROM club_price_bands WHERE club_id = ${clubId} ORDER BY sort_order, created_at
+`;
+
+// Precio de un grupo de turnos con las franjas del club; null si la cancha no tiene precio
+function groupPrice(court, bands, items) {
+  const { total } = bookingPrice(court, bands, items);
+  return { totalPrice: total, price: total != null ? Math.round((total / items.length) * 100) / 100 : null };
 }
+
+// PATCH /api/clubs/:id/booking-settings: solo la configuración de reservas, sin tocar los datos del club
+router.patch('/:id/booking-settings', requireAuth, requireClubManage, async (req, res, next) => {
+  try {
+    const horizon = parseBookingHorizon(req.body?.booking_horizon_days);
+    if (horizon.error) return res.status(400).json({ error: horizon.error });
+    const parsed = parsePayConfig(req.body);
+    if (parsed.error) return res.status(400).json({ error: parsed.error });
+    const pc = parsed.fields;
+    const sql = getDb();
+    const [club] = await sql`
+      UPDATE clubs SET
+        booking_horizon_days = COALESCE(${horizon.value ?? null}::int, booking_horizon_days),
+        booking_auto_confirm = COALESCE(${pc.booking_auto_confirm ?? null}::boolean, booking_auto_confirm),
+        booking_pay_full     = CASE WHEN ${'booking_pay_full' in pc}::boolean THEN ${pc.booking_pay_full ?? null}::boolean ELSE booking_pay_full END,
+        booking_pay_deposit  = COALESCE(${pc.booking_pay_deposit ?? null}::boolean, booking_pay_deposit),
+        booking_pay_club     = CASE WHEN ${'booking_pay_club' in pc}::boolean THEN ${pc.booking_pay_club ?? null}::boolean ELSE booking_pay_club END,
+        booking_deposit_type = CASE WHEN ${'booking_deposit_type' in pc}::boolean THEN ${pc.booking_deposit_type ?? null} ELSE booking_deposit_type END,
+        booking_deposit_value = CASE WHEN ${'booking_deposit_value' in pc}::boolean THEN ${pc.booking_deposit_value ?? null}::numeric ELSE booking_deposit_value END,
+        booking_cancel_hours = COALESCE(${pc.booking_cancel_hours ?? null}::int, booking_cancel_hours),
+        booking_daily_mail   = COALESCE(${pc.booking_daily_mail ?? null}::boolean, booking_daily_mail),
+        booking_mail_each    = COALESCE(${pc.booking_mail_each ?? null}::boolean, booking_mail_each)
+      WHERE id = ${req.params.id}
+      RETURNING booking_horizon_days, booking_auto_confirm, booking_pay_full, booking_pay_deposit, booking_deposit_type,
+                booking_deposit_value, booking_pay_club, booking_cancel_hours, booking_daily_mail, booking_mail_each
+    `;
+    res.json(club);
+  } catch (err) { next(err); }
+});
+
+// PUT /api/clubs/:id/pricing: franjas en el orden recibido, adicional de luz y, si llega, el precio base de cada cancha
+router.put('/:id/pricing', requireAuth, requireClubManage, async (req, res, next) => {
+  try {
+    const sql = getDb();
+    const courts = await sql`SELECT id FROM club_courts WHERE club_id = ${req.params.id}`;
+    const { bands, error } = parseBands(req.body?.bands, courts.map((c) => c.id));
+    if (error) return res.status(400).json({ error });
+    const light = parseLightFee(req.body?.light_fee);
+    if (light.error) return res.status(400).json({ error: light.error });
+    const cp = req.body?.court_prices !== undefined ? parseCourtPrices(req.body.court_prices, courts.map((c) => c.id)) : null;
+    if (cp?.error) return res.status(400).json({ error: cp.error });
+    const rows = bands.map((b) => ({ ...b, id: uid() }));
+    const [, [club], courtPrices] = await Promise.all([sql`
+      WITH del AS (DELETE FROM club_price_bands WHERE club_id = ${req.params.id})
+      INSERT INTO club_price_bands (id, club_id, days, start_time, end_time, court_ids, price_30, price_60, with_light, sort_order)
+      SELECT x.id, ${req.params.id}, x.days, x.start_time, x.end_time, x.court_ids, x.price_30, x.price_60, x.with_light, x.sort_order
+      FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb)
+        AS x(id text, days smallint[], start_time time, end_time time, court_ids text[], price_30 numeric, price_60 numeric, with_light boolean, sort_order int)
+    `, sql`UPDATE clubs SET light_fee = ${light.value} WHERE id = ${req.params.id} RETURNING light_fee`,
+    cp?.prices.length ? sql`
+      UPDATE club_courts cc SET price_30 = x.price_30, price_60 = x.price_60
+      FROM jsonb_to_recordset(${JSON.stringify(cp.prices)}::jsonb) AS x(id text, price_30 numeric, price_60 numeric)
+      WHERE cc.id = x.id AND cc.club_id = ${req.params.id}
+      RETURNING cc.id, cc.price_30, cc.price_60
+    ` : null]);
+    const out = { price_bands: await bandsQuery(sql, req.params.id), light_fee: club.light_fee };
+    if (cp) out.court_prices = courtPrices ?? [];
+    res.json(out);
+  } catch (err) { next(err); }
+});
 
 // Con canchas reales cargadas, clubs.courts refleja las activas
 async function syncLegacyCourtsCount(sql, clubId) {
@@ -1067,11 +1262,16 @@ async function syncLegacyCourtsCount(sql, clubId) {
 router.get('/:id/courts', optionalAuth, async (req, res, next) => {
   try {
     const sql = getDb();
-    const [club] = await sql`SELECT owner_id FROM clubs WHERE id = ${req.params.id}`;
+    const viewerId = req.user?.id ?? null;
+    const [club] = await sql`
+      SELECT owner_id,
+             EXISTS (SELECT 1 FROM club_staff cs WHERE cs.club_id = clubs.id AND cs.user_id = ${viewerId} AND 'config' = ANY(cs.perms)) AS is_config
+      FROM clubs WHERE id = ${req.params.id}
+    `;
     if (!club) return res.status(404).json({ error: 'Club no encontrado' });
-    const isManager = req.user?.role === 'admin' || (!!req.user && req.user.id === club.owner_id);
+    const isManager = req.user?.role === 'admin' || (!!viewerId && viewerId === club.owner_id) || club.is_config;
     const courts = await sql`
-      SELECT id, name, floor_type, wall_type, covered, lit, external_play, price_30, price_60, floor_color, description, active, sort_order
+      SELECT id, name, floor_type, wall_type, covered, lit, external_play, price_30, price_60, floor_color, description, no_light_from, active, sort_order
       FROM club_courts
       WHERE club_id = ${req.params.id} AND (${isManager}::boolean OR active = true)
       ORDER BY sort_order ASC, created_at ASC
@@ -1094,9 +1294,9 @@ router.post('/:id/courts', requireAuth, requireClubManage, async (req, res, next
       SELECT COALESCE(MAX(sort_order), -1) + 1 AS next_order FROM club_courts WHERE club_id = ${req.params.id}
     `;
     const [court] = await sql`
-      INSERT INTO club_courts (id, club_id, name, floor_type, wall_type, covered, lit, external_play, price_30, price_60, floor_color, description, sort_order)
-      VALUES (${uid()}, ${req.params.id}, ${name}, ${c.floor_type}, ${c.wall_type}, ${c.covered}, ${c.lit}, ${c.external_play}, ${c.price_30}, ${c.price_60}, ${c.floor_color}, ${c.description}, ${next_order})
-      RETURNING id, name, floor_type, wall_type, covered, lit, external_play, price_30, price_60, floor_color, description, active, sort_order
+      INSERT INTO club_courts (id, club_id, name, floor_type, wall_type, covered, lit, external_play, price_30, price_60, floor_color, description, no_light_from, sort_order)
+      VALUES (${uid()}, ${req.params.id}, ${name}, ${c.floor_type}, ${c.wall_type}, ${c.covered}, ${c.lit}, ${c.external_play}, ${c.price_30}, ${c.price_60}, ${c.floor_color}, ${c.description}, ${c.no_light_from}, ${next_order})
+      RETURNING id, name, floor_type, wall_type, covered, lit, external_play, price_30, price_60, floor_color, description, no_light_from, active, sort_order
     `;
     await syncLegacyCourtsCount(sql, req.params.id);
     res.status(201).json(court);
@@ -1119,9 +1319,9 @@ router.put('/:id/courts/:courtId', requireAuth, requireClubManage, async (req, r
         name = ${name}, floor_type = ${c.floor_type}, wall_type = ${c.wall_type},
         covered = ${c.covered}, lit = ${c.lit}, external_play = ${c.external_play},
         price_30 = ${c.price_30}, price_60 = ${c.price_60},
-        floor_color = ${c.floor_color}, description = ${c.description}, active = ${active}
+        floor_color = ${c.floor_color}, description = ${c.description}, no_light_from = ${c.no_light_from}, active = ${active}
       WHERE id = ${req.params.courtId} AND club_id = ${req.params.id}
-      RETURNING id, name, floor_type, wall_type, covered, lit, external_play, price_30, price_60, floor_color, description, active, sort_order
+      RETURNING id, name, floor_type, wall_type, covered, lit, external_play, price_30, price_60, floor_color, description, no_light_from, active, sort_order
     `;
     if (!court) return res.status(404).json({ error: 'Cancha no encontrada' });
     await syncLegacyCourtsCount(sql, req.params.id);
@@ -1164,7 +1364,7 @@ router.patch('/:id/courts/:courtId/move', requireAuth, requireClubManage, async 
     } // si ya está en la punta, no-op -- se devuelve la lista tal cual está.
 
     const updated = await sql`
-      SELECT id, name, floor_type, wall_type, covered, lit, external_play, price_30, price_60, floor_color, description, active, sort_order
+      SELECT id, name, floor_type, wall_type, covered, lit, external_play, price_30, price_60, floor_color, description, no_light_from, active, sort_order
       FROM club_courts WHERE club_id = ${req.params.id} ORDER BY sort_order ASC, created_at ASC
     `;
     res.json(updated);
@@ -1174,7 +1374,7 @@ router.patch('/:id/courts/:courtId/move', requireAuth, requireClubManage, async 
 // ── Mercado Pago Connect del club (Premium) ─────────────────────────────────
 // El dueño vincula su propia cuenta de MP para cobrar reservas desde la app.
 // GET /:id/mercadopago/connect: arma la URL de autorización de MP. Plan Club cuando esté habilitado.
-router.get('/:id/mercadopago/connect', requireAuth, requireClubManage, async (req, res, next) => {
+router.get('/:id/mercadopago/connect', requireAuth, requireClubOwner, async (req, res, next) => {
   try {
     const sql = getDb();
     const [club] = await sql`
@@ -1260,7 +1460,7 @@ router.get('/mercadopago/callback', async (req, res) => {
 
 // DELETE /:id/mercadopago: desvincular. No revoca el token en MP (eso lo hace
 // el dueño desde su propia cuenta); solo lo borramos de nuestro lado.
-router.delete('/:id/mercadopago', requireAuth, requireClubManage, async (req, res, next) => {
+router.delete('/:id/mercadopago', requireAuth, requireClubOwner, async (req, res, next) => {
   try {
     const sql = getDb();
     await sql`
@@ -1283,52 +1483,75 @@ router.post('/mercadopago/webhook', async (req, res) => {
     if (body?.type === 'payment' && body.data?.id) {
       const payment = await new Payment(platformMp).get({ id: body.data.id });
       const groupId = payment?.external_reference;
-      if (groupId) {
-        const sql = getDb();
-        const [first] = await sql`SELECT club_id, status FROM bookings WHERE group_id = ${groupId} LIMIT 1`;
-        if (first && first.status === 'pending') {
-          if (payment.status === 'approved') {
-            const rows = await sql`
-              SELECT id, status, date, start_time, duration_minutes, user_id, court_id
-              FROM bookings WHERE group_id = ${groupId} ORDER BY start_time
-            `;
-            try {
-              await sql`
-                UPDATE bookings
-                SET status = 'confirmed', payment_status = 'approved', mp_payment_id = ${String(payment.id)}, decided_at = NOW()
-                WHERE group_id = ${groupId}
-              `;
-              const [club] = await sql`SELECT name FROM clubs WHERE id = ${first.club_id}`;
-              await cancelOverlappingPending({
-                sql, clubId: first.club_id, confirmedRows: rows,
-                excludeGroupId: groupId, actorId: null, clubName: club?.name ?? 'El club',
-              });
-            } catch (e) {
-              // Carrera con otra reserva confirmada: el pago quedó aprobado pero
-              // el turno ya no está libre. Se deja registrado para revisar a mano.
-              if (e.code !== '23505') throw e;
-              await sql`
-                UPDATE bookings SET payment_status = 'approved', mp_payment_id = ${String(payment.id)}
-                WHERE group_id = ${groupId}
-              `;
-            }
-          } else if (payment.status === 'rejected' || payment.status === 'cancelled') {
-            await sql`
-              UPDATE bookings SET payment_status = 'rejected', mp_payment_id = ${String(payment.id)}
-              WHERE group_id = ${groupId} AND status = 'pending'
-            `;
-          }
-        }
-      }
+      if (groupId) await applyBookingPayment(getDb(), groupId, payment);
     }
-  } catch (_) {
-    // Nunca fallar: MP necesita siempre 200 para no reintentar
+  } catch (e) {
+    console.error('Webhook de reserva:', e?.message ?? e);
   }
+  // Siempre 200: si no, MP reintenta
   res.sendStatus(200);
 });
 
+// Un pago aprobado confirma el turno guardado; si el turno ya se ocupó, se devuelve
+async function applyBookingPayment(sql, groupId, payment) {
+  const rows = await sql`
+    SELECT b.id, b.status, b.date, b.start_time, b.duration_minutes, b.court_id, b.user_id, b.guest_name,
+           b.pay_mode, b.mp_payment_id, b.club_id, c.name AS club_name, c.owner_id, c.slot_minutes, c.mp_access_token,
+           cc.name AS court_name
+    FROM bookings b JOIN clubs c ON c.id = b.club_id LEFT JOIN club_courts cc ON cc.id = b.court_id
+    WHERE b.group_id = ${groupId} ORDER BY b.date, b.start_time
+  `;
+  if (!rows.length) return;
+  const first = rows[0];
+  const paymentId = String(payment.id);
+  const waiting = ['awaiting_payment', 'expired', 'pending'].includes(first.status);
+
+  if (payment.status !== 'approved') {
+    if (['rejected', 'cancelled'].includes(payment.status) && waiting) {
+      await sql`UPDATE bookings SET payment_status = 'rejected' WHERE group_id = ${groupId} AND status = ANY(${['awaiting_payment', 'pending']})`;
+    }
+    return;
+  }
+  if (first.mp_payment_id === paymentId || !waiting) return;
+
+  const amount = Number(payment.transaction_amount);
+  try {
+    await sql`
+      UPDATE bookings
+      SET status = 'confirmed', payment_status = 'approved', mp_payment_id = ${paymentId}, amount_paid = ${amount},
+          hold_until = NULL, decided_at = NOW()
+      WHERE group_id = ${groupId}
+    `;
+  } catch (e) {
+    if (e.code !== '23505') throw e;
+    const reason = 'El turno se ocupó mientras pagabas. Te devolvimos el pago.';
+    await sql`
+      UPDATE bookings
+      SET status = 'rejected', payment_status = 'approved', mp_payment_id = ${paymentId}, amount_paid = ${amount},
+          decision_reason = ${reason}, decided_at = NOW()
+      WHERE group_id = ${groupId}
+    `;
+    await refundBooking(sql, { groupId, token: first.mp_access_token, paymentId, amount, total: amount });
+    void notifyBooking(sql, 'rejected', groupId);
+    if (first.user_id) {
+      await sql`
+        INSERT INTO notifications (id, user_id, type, entity_id, body)
+        VALUES (${uid()}, ${first.user_id}, 'booking_decided', ${first.club_id}, ${`"${first.club_name}": ${reason}`})
+      `;
+    }
+    return;
+  }
+
+  const club = { id: first.club_id, owner_id: first.owner_id, name: first.club_name };
+  await cancelOverlappingPending({ sql, clubId: club.id, confirmedRows: rows, excludeGroupId: groupId, actorId: null, clubName: club.name });
+  const what = first.pay_mode === 'deposit' ? 'la seña de un turno' : 'un turno';
+  await notifyBookingManagers(sql, club, first.user_id,
+    `${first.guest_name} pagó ${what}${first.court_name ? ` en ${first.court_name}` : ''} para el ${bookingWhen(rows, first.slot_minutes)}.`);
+  void notifyBooking(sql, 'paid', groupId);
+  void notifyBooking(sql, 'club_new', groupId);
+}
+
 // Reservas: pending no bloquea, solo confirmed; la duración sale de clubs.slot_minutes, no del body
-const BOOKING_HORIZON_DAYS = 7;
 
 function isValidDateStr(s) {
   return typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(s));
@@ -1341,16 +1564,17 @@ function todayStr() {
 router.get('/:id/bookings', optionalAuth, async (req, res, next) => {
   try {
     const from = isValidDateStr(req.query.from) ? req.query.from : todayStr();
-    const to   = isValidDateStr(req.query.to)   ? req.query.to   : addDaysStr(todayStr(), BOOKING_HORIZON_DAYS - 1);
+    const to   = isValidDateStr(req.query.to)   ? req.query.to   : addDaysStr(todayStr(), DEFAULT_BOOKING_HORIZON - 1);
     const sql = getDb();
-    // status distingue "confirmed" (bloquea) de "pending" (aviso de demanda)
-    const bookings = await sql`
-      SELECT group_id, court_id, date, start_time, duration_minutes, status
+    // status distingue "confirmed" (bloquea) de "pending" (aviso de demanda); los turnos fijos van como filas virtuales
+    const [bookings, fixed] = await Promise.all([sql`
+      SELECT group_id, court_id, date, start_time, duration_minutes,
+             CASE WHEN status = 'awaiting_payment' THEN 'confirmed' ELSE status END AS status
       FROM bookings
-      WHERE club_id = ${req.params.id} AND status IN ('pending', 'confirmed')
-        AND date >= ${from} AND date <= ${to}
-    `;
-    res.json(bookings);
+      WHERE club_id = ${req.params.id} AND date >= ${from} AND date <= ${to}
+        AND (status IN ('pending', 'confirmed') OR (status = 'awaiting_payment' AND hold_until > NOW() - INTERVAL '1 minute'))
+    `, loadFixedTurns(sql, req.params.id, from, to)]);
+    res.json([...bookings, ...fixedRows(fixed.turns, fixed.skips, from, to)]);
   } catch (err) { next(err); }
 });
 
@@ -1360,20 +1584,27 @@ router.get('/:id/bookings/manage', requireAuth, requireClubBookingManage, async 
     const from = isValidDateStr(req.query.from) ? req.query.from : addDaysStr(todayStr(), -7);
     const to   = isValidDateStr(req.query.to)   ? req.query.to   : addDaysStr(todayStr(), 60);
     const sql = getDb();
-    const bookings = await sql`
+    const [bookings, overlaps] = await Promise.all([sql`
       SELECT b.id, b.group_id, b.court_id, c.name AS court_name, b.date, b.start_time,
              b.duration_minutes, b.price, b.status, b.guest_name, b.guest_contact, b.user_id,
              u.username AS user_username,
              b.decision_reason, b.decided_at, b.created_at,
-             b.payment_status, b.mp_preference_id, b.mp_payment_id
+             b.payment_status, b.mp_preference_id, b.mp_payment_id,
+             b.pay_mode, b.online_amount, b.deposit_amount, b.balance_amount, b.amount_paid, b.hold_until,
+             b.refund_amount, b.refund_status, b.balance_paid_at, bu.name AS balance_paid_by_name,
+             cu.name AS created_by_name, du.name AS decided_by_name
       FROM bookings b
       LEFT JOIN club_courts c ON c.id = b.court_id
       LEFT JOIN users u ON u.id = b.user_id
+      LEFT JOIN users cu ON cu.id = b.created_by
+      LEFT JOIN users du ON du.id = b.decided_by
+      LEFT JOIN users bu ON bu.id = b.balance_paid_by
       WHERE b.club_id = ${req.params.id} AND b.date >= ${from} AND b.date <= ${to}
+        AND (b.status IN ('pending', 'confirmed', 'rejected') OR (b.status = 'awaiting_payment' AND b.hold_until > NOW()))
       ORDER BY b.date, b.start_time
-    `;
+    `,
     // Otras pendientes en el mismo turno: confirmar esta las rechaza
-    const overlaps = await sql`
+    sql`
       SELECT b.group_id AS group_id, COUNT(DISTINCT b2.group_id)::int AS other_pending_count
       FROM bookings b
       JOIN bookings b2
@@ -1386,7 +1617,7 @@ router.get('/:id/bookings/manage', requireAuth, requireClubBookingManage, async 
       WHERE b.club_id = ${req.params.id} AND b.status = 'pending'
         AND b.date >= ${from} AND b.date <= ${to}
       GROUP BY b.group_id
-    `;
+    `]);
     const overlapMap = new Map(overlaps.map((r) => [r.group_id, r.other_pending_count]));
     res.json(bookings.map((b) => ({ ...b, other_pending_count: overlapMap.get(b.group_id) ?? 0 })));
   } catch (err) { next(err); }
@@ -1422,17 +1653,48 @@ function minutesToTime(mins) {
 }
 
 // Inserta N filas con el mismo group_id de forma atómica; el status depende de quien llama
-async function insertBookingGroup({ clubId, slotMinutes, items, court_id, price, userId, guestName, guestContact, status }) {
+const formatPesos = (n) => `$${Math.round(Number(n)).toLocaleString('es-AR')}`;
+
+// Dueño y encargados de reservas; sin dueño, los admins
+async function notifyBookingManagers(sql, club, actorId, body, type = 'booking_requested') {
+  try {
+    await sql`
+      INSERT INTO notifications (id, user_id, type, actor_id, entity_id, body)
+      SELECT substr(md5(random()::text || r.user_id), 1, 7), r.user_id, ${type}, ${actorId}, ${club.id}, ${body}
+      FROM (
+        SELECT owner_id AS user_id FROM clubs WHERE id = ${club.id} AND owner_id IS NOT NULL
+        UNION SELECT user_id FROM club_staff WHERE club_id = ${club.id} AND 'reservas' = ANY(perms)
+        UNION SELECT id FROM users WHERE role = 'admin' AND ${!club.owner_id}::boolean
+      ) r
+      WHERE r.user_id IS DISTINCT FROM ${actorId}
+    `;
+  } catch (e) {
+    console.error('No se pudo avisar de la reserva al club:', e.message);
+  }
+}
+
+// "2026-12-22 de 20:00 a 21:30 hs"
+function bookingWhen(items, slotMinutes) {
+  const first = items[0];
+  const start = String(first.start_time).slice(0, 5);
+  const end = minutesToTime(timeToMinutes(String(items[items.length - 1].start_time).slice(0, 5)) + slotMinutes);
+  return `${first.date} de ${start} a ${end} hs`;
+}
+
+async function insertBookingGroup({ clubId, slotMinutes, items, court_id, price, userId, guestName, guestContact, status, createdBy = null, extra = {} }) {
   const groupId = uid();
   return withTransaction(async (client) => {
     const rows = [];
     for (const { date, start_time } of items) {
       const { rows: [row] } = await client.query(
         `INSERT INTO bookings
-           (id, group_id, club_id, court_id, user_id, guest_name, guest_contact, date, start_time, duration_minutes, price, status)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+           (id, group_id, club_id, court_id, user_id, guest_name, guest_contact, date, start_time, duration_minutes, price, status, created_by,
+            pay_mode, online_amount, deposit_amount, balance_amount, hold_until, cancel_until)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
          RETURNING id, group_id, club_id, court_id, date, start_time, duration_minutes, price, status, created_at`,
-        [uid(), groupId, clubId, court_id, userId, guestName, guestContact, date, start_time, slotMinutes, price, status],
+        [uid(), groupId, clubId, court_id, userId, guestName, guestContact, date, start_time, slotMinutes, price, status, createdBy,
+          extra.pay_mode ?? null, extra.online_amount ?? null, extra.deposit_amount ?? null, extra.balance_amount ?? null,
+          extra.hold_until ?? null, extra.cancel_until ?? null],
       );
       rows.push(row);
     }
@@ -1460,7 +1722,7 @@ async function cancelOverlappingPending({ sql, clubId, confirmedRows, excludeGro
     const reason = 'El club confirmó otra reserva para este mismo horario.';
     await sql`
       UPDATE bookings
-      SET status = 'rejected', decision_reason = ${reason}, decided_at = NOW()
+      SET status = 'rejected', decision_reason = ${reason}, decided_at = NOW(), decided_by = ${actorId}
       WHERE club_id = ${clubId} AND group_id = ANY(${groupIds}) AND status = 'pending'
     `;
 
@@ -1477,6 +1739,7 @@ async function cancelOverlappingPending({ sql, clubId, confirmedRows, excludeGro
         console.error('No se pudo notificar la cancelación en cascada:', notifyErr.message);
       }
     }
+    for (const g of groupIds) void notifyBooking(sql, 'rejected', g);
     return groupIds;
   } catch (err) {
     console.error('No se pudo cancelar reservas superpuestas:', err.message);
@@ -1494,13 +1757,25 @@ router.post('/:id/bookings', optionalAuth, async (req, res, next) => {
     if (!isValidDateStr(req.body?.date)) return res.status(400).json({ error: 'Fecha inválida' });
 
     const sql = getDb();
-    const [club] = await sql`SELECT id, name, owner_id, slot_minutes, mp_access_token FROM clubs WHERE id = ${req.params.id}`;
+    const [[club]] = await Promise.all([
+      sql`
+        SELECT c.id, c.name, c.owner_id, c.slot_minutes, c.mp_access_token, c.booking_horizon_days,
+               c.booking_auto_confirm, c.booking_pay_full, c.booking_pay_deposit, c.booking_deposit_type,
+               c.booking_deposit_value, c.booking_pay_club, c.booking_cancel_hours,
+               (c.owner_id IS NOT NULL AND (NOT ${CLUB_PLAN_ENABLED} OR EXISTS (
+                 SELECT 1 FROM subscriptions s
+                 WHERE s.user_id = c.owner_id AND s.plan = 'club' AND s.status = 'active'
+               ))) AS can_collect_online
+        FROM clubs c WHERE c.id = ${req.params.id}
+      `,
+      expireHolds(sql, req.params.id),
+    ]);
     if (!club) return res.status(404).json({ error: 'Club no encontrado' });
 
     const { items, error: slotsError } = expandBookingSlots(req.body.date, req.body?.slots, club.slot_minutes, MAX_SLOTS_PER_BOOKING);
     if (slotsError) return res.status(400).json({ error: slotsError });
-    if (!withinHorizon(req.body.date, items[0].start_time, todayStr(), BOOKING_HORIZON_DAYS)) {
-      return res.status(400).json({ error: `Sólo se puede reservar dentro de los próximos ${BOOKING_HORIZON_DAYS} días` });
+    if (!withinHorizon(req.body.date, items[0].start_time, todayStr(), club.booking_horizon_days)) {
+      return res.status(400).json({ error: `Sólo se puede reservar dentro de los próximos ${club.booking_horizon_days} días` });
     }
     if (hasStarted(items[0], arNow())) return res.status(400).json({ error: 'Ese horario ya pasó' });
 
@@ -1509,19 +1784,29 @@ router.post('/:id/bookings', optionalAuth, async (req, res, next) => {
     let price = null;
     let totalPrice = null;
     if (req.body?.court_id) {
-      const [court] = await sql`
-        SELECT id, name, price_30, price_60 FROM club_courts WHERE id = ${req.body.court_id} AND club_id = ${req.params.id} AND active = true
-      `;
+      const [[court], bands, fixed] = await Promise.all([
+        sql`SELECT id, name, price_30, price_60, no_light_from FROM club_courts WHERE id = ${req.body.court_id} AND club_id = ${req.params.id} AND active = true`,
+        bandsQuery(sql, req.params.id),
+        loadFixedTurns(sql, req.params.id, items[0].date, items[items.length - 1].date),
+      ]);
       if (!court) return res.status(400).json({ error: 'Cancha no válida' });
+      if (items.some((it) => isDark(court, it.start_time))) return res.status(400).json({ error: 'La cancha no tiene luz en ese horario' });
+      if (fixedConflict(fixed.turns, fixed.skips, court.id, items)) return res.status(409).json({ error: 'Ese horario es de un turno fijo.' });
       court_id = court.id;
       court_name = court.name;
-      // Precio total repartido en partes iguales entre las filas; es solo informativo
-      totalPrice = computeTotalPrice(court.price_30, court.price_60, items.length);
-      price = totalPrice != null ? Math.round((totalPrice / items.length) * 100) / 100 : null;
+      ({ totalPrice, price } = groupPrice(court, bands, items));
     }
 
+    const cfg = payConfig(club);
+    const options = payOptions(cfg, { online: !!club.mp_access_token && club.can_collect_online, hasPrice: totalPrice != null });
+    const pay = req.body?.pay ?? options[0];
+    if (!options.includes(pay)) return res.status(400).json({ error: 'Esa forma de pago no está disponible' });
+    const plan = bookingPlan(pay, totalPrice, cfg);
+    const holdUntil = plan.status === 'awaiting_payment' ? holdUntilFrom() : null;
+
+    let bookings;
     try {
-      const bookings = await insertBookingGroup({
+      bookings = await insertBookingGroup({
         clubId: req.params.id,
         slotMinutes: club.slot_minutes,
         items,
@@ -1530,74 +1815,49 @@ router.post('/:id/bookings', optionalAuth, async (req, res, next) => {
         userId: req.user?.id ?? null,
         guestName: guest_name,
         guestContact: guest_contact,
-        status: 'pending',
+        status: plan.status,
+        extra: {
+          pay_mode: pay, online_amount: plan.online || null, deposit_amount: plan.deposit, balance_amount: plan.balance,
+          hold_until: holdUntil, cancel_until: cancelUntil(items[0].date, items[0].start_time, cfg.cancelHours),
+        },
       });
-      const groupId = bookings[0].group_id;
-
-      // Club con Mercado Pago vinculado y precio cargado: se cobra online y la
-      // reserva se confirma sola cuando el webhook avisa el pago aprobado. Sin
-      // alguna de las dos cosas, sigue el flujo manual de siempre.
-      let checkout_url = null;
-      if (club.mp_access_token && totalPrice != null) {
-        try {
-          const clubMp = new MercadoPagoConfig({ accessToken: club.mp_access_token });
-          // auto_return exige back_urls https; en dev (FRONTEND_URL http) se omite o MP rechaza toda la preferencia
-          const frontendIsHttps = /^https:\/\//.test(process.env.FRONTEND_URL || '');
-          const pref = await new Preference(clubMp).create({
-            body: {
-              items: [{ title: `Turno en ${club.name}`, quantity: 1, unit_price: totalPrice, currency_id: 'ARS' }],
-              external_reference: groupId,
-              notification_url: `${process.env.API_PUBLIC_URL}/api/clubs/mercadopago/webhook`,
-              back_urls: {
-                success: `${process.env.FRONTEND_URL}/club/${req.params.id}?pago=exito`,
-                pending: `${process.env.FRONTEND_URL}/club/${req.params.id}?pago=pendiente`,
-                failure: `${process.env.FRONTEND_URL}/club/${req.params.id}?pago=error`,
-              },
-              ...(frontendIsHttps ? { auto_return: 'approved' } : {}),
-            },
-          });
-          checkout_url = pref.init_point ?? pref.sandbox_init_point ?? null;
-          await sql`UPDATE bookings SET mp_preference_id = ${pref.id}, payment_status = 'pending' WHERE group_id = ${groupId}`;
-        } catch (mpErr) {
-          // No se pudo armar el cobro: la reserva queda pending para aprobar a mano
-          console.error('No se pudo crear la preferencia de pago de la reserva:', mpErr.message);
-        }
-      }
-
-      // Avisar al dueño, o a los admins si no hay dueño; best-effort. Si va a
-      // pago online no hace falta que apruebe nada, pero igual se entera.
-      try {
-        const endTime = minutesToTime(timeToMinutes(items[items.length - 1].start_time) + club.slot_minutes);
-        const courtLabel = court_name ? ` en ${court_name}` : '';
-        const body = checkout_url
-          ? `${guest_name} está pagando un turno${courtLabel} para el ${req.body.date} de ${items[0].start_time} a ${endTime} hs.`
-          : `${guest_name} pidió un turno${courtLabel} para el ${req.body.date} de ${items[0].start_time} a ${endTime} hs.`;
-        const actorId = req.user?.id ?? null;
-        // entity_id es el club: el front lleva a su ficha
-        if (club.owner_id) {
-          await sql`
-            INSERT INTO notifications (id, user_id, type, actor_id, entity_id, body)
-            VALUES (${uid()}, ${club.owner_id}, 'booking_requested', ${actorId}, ${req.params.id}, ${body})
-          `;
-        } else {
-          const admins = await sql`SELECT id FROM users WHERE role = 'admin'`;
-          for (const admin of admins) {
-            if (admin.id === actorId) continue;
-            await sql`
-              INSERT INTO notifications (id, user_id, type, actor_id, entity_id, body)
-              VALUES (${uid()}, ${admin.id}, 'booking_requested', ${actorId}, ${req.params.id}, ${body})
-            `;
-          }
-        }
-      } catch (notifyErr) {
-        console.error('No se pudo notificar la solicitud de turno nueva:', notifyErr.message);
-      }
-
-      res.status(201).json({ bookings, checkout_url });
     } catch (e) {
       if (e.code === '23505') return res.status(409).json({ error: 'Ese horario ya no está completamente disponible -- alguien tomó uno de esos turnos justo antes que vos.' });
       throw e;
     }
+    const groupId = bookings[0].group_id;
+
+    let checkout_url = null;
+    if (plan.status === 'awaiting_payment') {
+      try {
+        const pref = await createBookingCheckout({
+          token: club.mp_access_token, groupId, clubId: req.params.id, amount: plan.online, holdUntil,
+          title: `${pay === 'deposit' ? 'Seña de turno' : 'Turno'} en ${club.name}${court_name ? ` · ${court_name}` : ''}`,
+        });
+        checkout_url = pref.init_point;
+        await sql`
+          UPDATE bookings SET mp_preference_id = ${pref.preference_id}, mp_init_point = ${checkout_url}, payment_status = 'pending'
+          WHERE group_id = ${groupId}
+        `;
+      } catch (mpErr) {
+        console.error('No se pudo crear la preferencia de pago de la reserva:', mpErr.message);
+        await sql`UPDATE bookings SET status = 'expired' WHERE group_id = ${groupId}`;
+        return res.status(502).json({ error: 'No pudimos armar el pago. Probá de nuevo en un rato.' });
+      }
+    } else {
+      if (plan.status === 'confirmed') {
+        await cancelOverlappingPending({
+          sql, clubId: req.params.id, confirmedRows: bookings, excludeGroupId: groupId, actorId: req.user?.id ?? null, clubName: club.name,
+        });
+      }
+      const verb = plan.status === 'confirmed' ? 'reservó' : 'pidió';
+      await notifyBookingManagers(sql, club, req.user?.id ?? null,
+        `${guest_name} ${verb} un turno${court_name ? ` en ${court_name}` : ''} para el ${bookingWhen(items, club.slot_minutes)}. Paga en el club.`);
+      void notifyBooking(sql, plan.status === 'confirmed' ? 'confirmed' : 'requested', groupId);
+      void notifyBooking(sql, 'club_new', groupId);
+    }
+
+    res.status(201).json({ bookings, checkout_url, status: plan.status, hold_until: holdUntil });
   } catch (err) { next(err); }
 });
 
@@ -1610,7 +1870,10 @@ router.post('/:id/bookings/manual', requireAuth, requireClubBookingManage, async
     if (req.body.date < todayStr()) return res.status(400).json({ error: 'No se puede bloquear una fecha pasada' });
 
     const sql = getDb();
-    const [club] = await sql`SELECT id, name, slot_minutes FROM clubs WHERE id = ${req.params.id}`;
+    const [[club]] = await Promise.all([
+      sql`SELECT id, name, slot_minutes FROM clubs WHERE id = ${req.params.id}`,
+      expireHolds(sql, req.params.id),
+    ]);
     if (!club) return res.status(404).json({ error: 'Club no encontrado' });
 
     const { items, error: slotsError } = expandBookingSlots(req.body.date, req.body?.slots, club.slot_minutes, MAX_SLOTS_PER_BOOKING);
@@ -1619,13 +1882,15 @@ router.post('/:id/bookings/manual', requireAuth, requireClubBookingManage, async
     let court_id = null;
     let price = null;
     if (req.body?.court_id) {
-      const [court] = await sql`
-        SELECT id, price_30, price_60 FROM club_courts WHERE id = ${req.body.court_id} AND club_id = ${req.params.id} AND active = true
-      `;
+      const [[court], bands, fixed] = await Promise.all([
+        sql`SELECT id, price_30, price_60 FROM club_courts WHERE id = ${req.body.court_id} AND club_id = ${req.params.id} AND active = true`,
+        bandsQuery(sql, req.params.id),
+        loadFixedTurns(sql, req.params.id, items[0].date, items[items.length - 1].date),
+      ]);
       if (!court) return res.status(400).json({ error: 'Cancha no válida' });
+      if (fixedConflict(fixed.turns, fixed.skips, court.id, items)) return res.status(409).json({ error: 'Ese horario es de un turno fijo. Salteá esa fecha desde Turnos fijos.' });
       court_id = court.id;
-      const totalPrice = computeTotalPrice(court.price_30, court.price_60, items.length);
-      price = totalPrice != null ? Math.round((totalPrice / items.length) * 100) / 100 : null;
+      ({ price } = groupPrice(court, bands, items));
     }
 
     try {
@@ -1639,6 +1904,7 @@ router.post('/:id/bookings/manual', requireAuth, requireClubBookingManage, async
         guestName: guest_name,
         guestContact: guest_contact,
         status: 'confirmed',
+        createdBy: req.user.id,
       });
       // El bloqueo manual rechaza las pending del mismo turno
       await cancelOverlappingPending({
@@ -1657,6 +1923,17 @@ router.post('/:id/bookings/manual', requireAuth, requireClubBookingManage, async
 // PATCH .../bookings/:groupId: confirmar, rechazar o liberar (rejected); el rechazo lleva motivo
 router.patch('/:id/bookings/:groupId', requireAuth, requireClubBookingManage, async (req, res, next) => {
   try {
+    if (req.body?.balance_paid === true) {
+      const sql = getDb();
+      const rows = await sql`
+        UPDATE bookings SET balance_paid_at = NOW(), balance_paid_by = ${req.user.id}
+        WHERE club_id = ${req.params.id} AND group_id = ${req.params.groupId} AND status = 'confirmed'
+          AND balance_paid_at IS NULL AND COALESCE(balance_amount, price) IS NOT NULL
+        RETURNING balance_paid_at, (SELECT name FROM users WHERE id = ${req.user.id}) AS by_name
+      `;
+      if (!rows.length) return res.status(409).json({ error: 'No hay saldo para marcar en esta reserva' });
+      return res.json({ group_id: req.params.groupId, balance_paid_at: rows[0].balance_paid_at, balance_paid_by_name: rows[0].by_name });
+    }
     const status = req.body?.status;
     if (!['confirmed', 'rejected'].includes(status)) {
       return res.status(400).json({ error: "status debe ser 'confirmed' o 'rejected'" });
@@ -1669,7 +1946,7 @@ router.patch('/:id/bookings/:groupId', requireAuth, requireClubBookingManage, as
     const sql = getDb();
     const rows = await sql`
       SELECT b.id, b.status, b.date, b.start_time, b.duration_minutes, b.user_id, b.court_id,
-             c.name AS court_name
+             b.amount_paid, b.mp_payment_id, c.name AS court_name
       FROM bookings b
       LEFT JOIN club_courts c ON c.id = b.court_id
       WHERE b.club_id = ${req.params.id} AND b.group_id = ${req.params.groupId}
@@ -1678,6 +1955,9 @@ router.patch('/:id/bookings/:groupId', requireAuth, requireClubBookingManage, as
     if (!rows.length) return res.status(404).json({ error: 'Reserva no encontrada' });
 
     const currentStatus = rows[0].status;
+    if (['awaiting_payment', 'expired'].includes(currentStatus)) {
+      return res.status(409).json({ error: 'Esta reserva todavía no se pagó' });
+    }
     if (currentStatus === 'rejected') {
       return res.status(400).json({ error: 'Esta reserva ya fue rechazada' });
     }
@@ -1685,12 +1965,12 @@ router.patch('/:id/bookings/:groupId', requireAuth, requireClubBookingManage, as
       return res.status(400).json({ error: `Esta reserva ya está ${status === 'confirmed' ? 'confirmada' : 'rechazada'}` });
     }
 
-    const [club] = await sql`SELECT name FROM clubs WHERE id = ${req.params.id}`;
+    const [club] = await sql`SELECT name, mp_access_token FROM clubs WHERE id = ${req.params.id}`;
 
     try {
       await sql`
         UPDATE bookings
-        SET status = ${status}, decision_reason = ${decision_reason}, decided_at = NOW()
+        SET status = ${status}, decision_reason = ${decision_reason}, decided_at = NOW(), decided_by = ${req.user.id}
         WHERE club_id = ${req.params.id} AND group_id = ${req.params.groupId}
       `;
     } catch (e) {
@@ -1708,6 +1988,13 @@ router.patch('/:id/bookings/:groupId', requireAuth, requireClubBookingManage, as
         })
       : [];
 
+    // Si cancela el club se devuelve todo lo pagado por la app
+    const paid = Number(rows[0].amount_paid) || 0;
+    const refund = status === 'rejected' && paid > 0
+      ? await refundBooking(sql, { groupId: req.params.groupId, token: club?.mp_access_token, paymentId: rows[0].mp_payment_id, amount: paid, total: paid })
+      : null;
+    void notifyBooking(sql, status === 'confirmed' ? 'confirmed' : currentStatus === 'confirmed' ? 'cancelled_club' : 'rejected', req.params.groupId);
+
     // Avisar a quien reservó solo si tenía cuenta
     const userId = rows[0].user_id;
     if (userId) {
@@ -1717,7 +2004,8 @@ router.patch('/:id/bookings/:groupId', requireAuth, requireClubBookingManage, as
         const endTime = minutesToTime(timeToMinutes(lastRow.start_time.slice(0, 5)) + lastRow.duration_minutes);
         const courtLabel = rows[0].court_name ? ` en ${rows[0].court_name}` : '';
         const when = `${rows[0].date} de ${startTime} a ${endTime} hs`;
-        const reasonSuffix = decision_reason ? ` Motivo: "${decision_reason}"` : '';
+        const reasonSuffix = (decision_reason ? ` Motivo: "${decision_reason}"` : '')
+          + (refund === 'refunded' ? ` Te devolvimos ${formatPesos(paid)}.` : '');
         const body = status === 'confirmed'
           ? `El club "${club?.name ?? ''}" confirmó tu turno${courtLabel} del ${when}.`
           : currentStatus === 'confirmed'
@@ -1733,7 +2021,7 @@ router.patch('/:id/bookings/:groupId', requireAuth, requireClubBookingManage, as
       }
     }
 
-    res.json({ group_id: req.params.groupId, status, decision_reason, bumped_group_ids: bumpedGroupIds });
+    res.json({ group_id: req.params.groupId, status, decision_reason, bumped_group_ids: bumpedGroupIds, refund_status: refund, refund_amount: refund ? paid : null });
   } catch (err) { next(err); }
 });
 

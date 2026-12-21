@@ -212,6 +212,11 @@ export function parseProfileUpdate(body, current = {}, now = new Date()) {
     if (typeof body.whatsapp_public !== 'boolean') throw new ProfileError('whatsapp_public debe ser booleano');
     out.whatsapp_public = body.whatsapp_public;
   }
+  for (const k of ['mail_bookings', 'mail_reminders']) {
+    if (!has(k)) continue;
+    if (typeof body[k] !== 'boolean') throw new ProfileError(`${k} debe ser booleano`);
+    out[k] = body[k];
+  }
 
   for (const net of SOCIAL_NETWORKS) if (has(net)) out[net] = parseHandle(net, body[net]);
   if (has('website')) out.website = parseWebsite(body.website);
@@ -281,4 +286,10 @@ export function missingProfileFields(row = {}) {
     emergency: Array.isArray(row.emergency_contacts) && row.emergency_contacts.length > 0,
   };
   return PROFILE_CHECKLIST.filter((k) => !has[k]);
+}
+
+/** Zona del usuario para precargar filtros: sólo provincia y localidad de Argentina, nunca la dirección. */
+export function profileZone(row) {
+  if (row?.country !== 'AR' || !row.province) return null;
+  return { province: row.province, locality: row.locality || null };
 }

@@ -396,7 +396,8 @@ ALTER TABLE IF EXISTS notifications ADD CONSTRAINT notifications_type_check
                   'booking_cancelled','registration_received','registration_decided','registration_partner',
                   'friendly_added','friendly_joined','friendly_left','friendly_removed','friendly_full',
                   'friendly_updated','friendly_proposal','friendly_confirmed','friendly_cancelled','friendly_reminder',
-                  'registration_refund_failed','commission_due','club_tournament_signup','join_request_decided'));
+                  'registration_refund_failed','commission_due','club_tournament_signup','join_request_decided',
+                  'club_staff_invite','club_staff_joined','fixed_turn_created','fixed_turn_absence'));
 
 -- Broadcasts de admin: lista de destinatarios cuando target = 'user' (varios usuarios).
 -- La tabla vive en migration_admin_broadcasts.sql; el IF EXISTS evita fallar si aún no se creó.
@@ -552,12 +553,16 @@ CREATE INDEX IF NOT EXISTS idx_bookings_group ON bookings(group_id);
 -- Dos índices únicos parciales porque un court_id NULL no colisiona; solo "confirmed" bloquea
 DROP INDEX IF EXISTS uq_bookings_slot_with_court;
 DROP INDEX IF EXISTS uq_bookings_slot_no_court;
+-- Reservas v2: un turno guardado mientras se paga también bloquea; status queda sin CHECK hasta acá
+ALTER TABLE bookings DROP CONSTRAINT IF EXISTS bookings_status_check;
+ALTER TABLE bookings ADD CONSTRAINT bookings_status_check
+  CHECK (status IN ('pending', 'confirmed', 'rejected', 'awaiting_payment', 'expired'));
 CREATE UNIQUE INDEX IF NOT EXISTS uq_bookings_slot_with_court
   ON bookings(club_id, court_id, date, start_time)
-  WHERE status = 'confirmed' AND court_id IS NOT NULL;
+  WHERE status IN ('confirmed', 'awaiting_payment') AND court_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_bookings_slot_no_court
   ON bookings(club_id, date, start_time)
-  WHERE status = 'confirmed' AND court_id IS NULL;
+  WHERE status IN ('confirmed', 'awaiting_payment') AND court_id IS NULL;
 
 -- ─── Fase 4: turnos de 30 min, precio por 30/60 min ───
 ALTER TABLE clubs ALTER COLUMN slot_minutes SET DEFAULT 30;
@@ -1078,3 +1083,122 @@ CREATE TABLE IF NOT EXISTS admin_actions (
 );
 CREATE INDEX IF NOT EXISTS idx_admin_actions_target ON admin_actions(target_user_id, created_at DESC);
 ALTER TABLE club_requests ADD COLUMN IF NOT EXISTS rejection_reason TEXT;
+
+
+-- Clubes base: provincia, partido y localidad de Georef, revisión de la ubicación y reclamo junto al alta.
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS province_id         TEXT;
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS province            TEXT;
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS department          TEXT;
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS locality            TEXT;
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS location_review     BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS location_checked_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS idx_clubs_province_locality ON clubs(province_id, locality);
+CREATE INDEX IF NOT EXISTS idx_clubs_location_review ON clubs(id) WHERE location_review;
+ALTER TABLE club_requests ADD COLUMN IF NOT EXISTS owner_claim JSONB;
+
+-- Reservas v2 · precios: franjas, cancha sin luz y adicional de luz
+ALTER TABLE club_courts ADD COLUMN IF NOT EXISTS no_light_from TIME;
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS light_fee NUMERIC(12,2);
+CREATE TABLE IF NOT EXISTS club_price_bands (
+  id          TEXT PRIMARY KEY,
+  club_id     TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  days        SMALLINT[] NOT NULL,
+  start_time  TIME NOT NULL,
+  end_time    TIME,
+  court_ids   TEXT[] NOT NULL DEFAULT '{}',
+  price_30    NUMERIC(12,2),
+  price_60    NUMERIC(12,2),
+  with_light  BOOLEAN NOT NULL DEFAULT false,
+  sort_order  INT NOT NULL DEFAULT 0,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_club_price_bands_club ON club_price_bands(club_id, sort_order);
+
+-- Reservas v2 · encargados del club con permisos por área
+CREATE TABLE IF NOT EXISTS club_staff (
+  club_id   TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  user_id   TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  perms     TEXT[] NOT NULL DEFAULT '{reservas}',
+  added_by  TEXT REFERENCES users(id) ON DELETE SET NULL,
+  added_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (club_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_club_staff_user ON club_staff(user_id);
+CREATE TABLE IF NOT EXISTS club_staff_invitations (
+  id                 TEXT PRIMARY KEY,
+  club_id            TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  invited_by         TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  invited_identifier TEXT,
+  invited_user_id    TEXT REFERENCES users(id) ON DELETE CASCADE,
+  perms              TEXT[] NOT NULL,
+  token_hash         TEXT UNIQUE,
+  status             TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','accepted','rejected','cancelled')),
+  created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_club_staff_inv_club ON club_staff_invitations(club_id) WHERE status = 'pending';
+ALTER TABLE bookings ADD COLUMN IF NOT EXISTS created_by TEXT REFERENCES users(id) ON DELETE SET NULL;
+ALTER TABLE bookings ADD COLUMN IF NOT EXISTS decided_by TEXT REFERENCES users(id) ON DELETE SET NULL;
+
+-- Reservas v2 · anticipación máxima para reservar, en días
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS booking_horizon_days INT NOT NULL DEFAULT 14;
+
+-- Reservas v2 · cobro, seña, confirmación automática y plazo de cancelación
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS booking_auto_confirm  BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS booking_pay_full      BOOLEAN;
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS booking_pay_deposit   BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS booking_deposit_type  TEXT CHECK (booking_deposit_type IN ('percent', 'amount'));
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS booking_deposit_value NUMERIC(12,2);
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS booking_pay_club      BOOLEAN;
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS booking_cancel_hours  INT NOT NULL DEFAULT 24;
+ALTER TABLE bookings ADD COLUMN IF NOT EXISTS pay_mode        TEXT CHECK (pay_mode IN ('full', 'deposit', 'club'));
+ALTER TABLE bookings ADD COLUMN IF NOT EXISTS online_amount   NUMERIC(12,2);
+ALTER TABLE bookings ADD COLUMN IF NOT EXISTS deposit_amount  NUMERIC(12,2);
+ALTER TABLE bookings ADD COLUMN IF NOT EXISTS balance_amount  NUMERIC(12,2);
+ALTER TABLE bookings ADD COLUMN IF NOT EXISTS amount_paid     NUMERIC(12,2);
+ALTER TABLE bookings ADD COLUMN IF NOT EXISTS hold_until      TIMESTAMPTZ;
+ALTER TABLE bookings ADD COLUMN IF NOT EXISTS cancel_until    TIMESTAMPTZ;
+ALTER TABLE bookings ADD COLUMN IF NOT EXISTS mp_init_point   TEXT;
+ALTER TABLE bookings ADD COLUMN IF NOT EXISTS refund_amount   NUMERIC(12,2);
+ALTER TABLE bookings ADD COLUMN IF NOT EXISTS refund_status   TEXT CHECK (refund_status IN ('refunded', 'refund_failed'));
+ALTER TABLE bookings ADD COLUMN IF NOT EXISTS refund_error    TEXT;
+ALTER TABLE bookings ADD COLUMN IF NOT EXISTS balance_paid_at TIMESTAMPTZ;
+ALTER TABLE bookings ADD COLUMN IF NOT EXISTS balance_paid_by TEXT REFERENCES users(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS idx_bookings_hold ON bookings(club_id) WHERE status = 'awaiting_payment';
+
+-- Reservas v2 · turnos fijos semanales; las fechas se calculan, solo se guardan las excepciones
+CREATE TABLE IF NOT EXISTS club_fixed_turns (
+  id            TEXT PRIMARY KEY,
+  club_id       TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  court_id      TEXT NOT NULL REFERENCES club_courts(id) ON DELETE CASCADE,
+  weekday       SMALLINT NOT NULL CHECK (weekday BETWEEN 1 AND 7),
+  start_time    TIME NOT NULL,
+  slots         INT NOT NULL CHECK (slots BETWEEN 1 AND 8),
+  user_id       TEXT REFERENCES users(id) ON DELETE SET NULL,
+  guest_name    TEXT,
+  guest_contact TEXT,
+  starts_on     DATE NOT NULL,
+  ends_on       DATE,
+  created_by    TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_fixed_turns_club ON club_fixed_turns(club_id);
+CREATE INDEX IF NOT EXISTS idx_fixed_turns_user ON club_fixed_turns(user_id) WHERE user_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS club_fixed_turn_skips (
+  turn_id    TEXT NOT NULL REFERENCES club_fixed_turns(id) ON DELETE CASCADE,
+  date       DATE NOT NULL,
+  kind       TEXT NOT NULL CHECK (kind IN ('salteada', 'aviso', 'liberada')),
+  created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (turn_id, date)
+);
+
+-- Reservas v2 · avisos: agenda diaria, mail por reserva y recordatorio 24 h antes
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS booking_daily_mail BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS booking_mail_each  BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS agenda_sent_on     DATE;
+ALTER TABLE bookings ADD COLUMN IF NOT EXISTS reminder_sent_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS idx_bookings_reminder ON bookings(date) WHERE status = 'confirmed' AND reminder_sent_at IS NULL AND user_id IS NOT NULL;
+
+-- Reservas v2 · el jugador puede dejar de recibir los mails de sus reservas o el recordatorio
+ALTER TABLE users ADD COLUMN IF NOT EXISTS mail_bookings  BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS mail_reminders BOOLEAN NOT NULL DEFAULT true;

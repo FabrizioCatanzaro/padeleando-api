@@ -42,3 +42,13 @@ export function withinHorizon(date, firstTime, today, horizonDays) {
 
 // Un turno que ya empezó no se puede reservar
 export const hasStarted = (item, now) => `${item.date} ${item.start_time}` <= `${now.date} ${now.time}`;
+
+// Anticipación máxima para reservar, en días; el club elige una de estas
+export const BOOKING_HORIZON_OPTIONS = [7, 14, 21, 30, 60, 90];
+export const DEFAULT_BOOKING_HORIZON = 14;
+
+export function parseBookingHorizon(v) {
+  if (v === undefined) return { value: undefined };
+  const n = Number(v);
+  return BOOKING_HORIZON_OPTIONS.includes(n) ? { value: n } : { error: 'Anticipación inválida' };
+}

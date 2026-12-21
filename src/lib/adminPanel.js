@@ -76,7 +76,7 @@ export const CLUB_FILTERS = {
   sin_dueno:     'c.owner_id IS NULL',
   reservas:      `(c.owner_id IS NOT NULL AND EXISTS (SELECT 1 FROM club_courts cc WHERE cc.club_id = c.id AND cc.active))`,
   mercado_pago:  'c.mp_access_token IS NOT NULL',
-  sin_ubicacion: '(c.lat IS NULL OR c.lon IS NULL)',
+  sin_ubicacion: '(c.lat IS NULL OR c.lon IS NULL OR c.province_id IS NULL)',
 };
 
 export function parseClubList(query = {}) {
@@ -169,3 +169,21 @@ export function recentFeed({ users = [], tournaments = [], requests = [], claims
 }
 
 export const ADMIN_ACTIONS = ['grant_plan', 'extend_plan', 'revoke_plan', 'set_gender', 'allow_username', 'delete_user'];
+
+export const LOCATION_BATCH_MAX = 200;
+
+/** Lote de ubicaciones de Georef para varios clubes: descarta los inválidos y repetidos. */
+export function parseLocationBatch(items, parseClubLocation) {
+  if (!Array.isArray(items)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of items.slice(0, LOCATION_BATCH_MAX)) {
+    const id = typeof item?.id === 'string' ? item.id : null;
+    if (!id || seen.has(id)) continue;
+    const { fields, error } = parseClubLocation(item);
+    if (error || !fields.province_id || !fields.locality) continue;
+    seen.add(id);
+    out.push({ id, ...fields });
+  }
+  return out;
+}

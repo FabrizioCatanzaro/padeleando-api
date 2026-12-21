@@ -26,9 +26,15 @@ const SECRET       = process.env.JWT_SECRET;
 const IS_PROD      = process.env.NODE_ENV === 'production';
 const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 
-// Clubes del usuario como dueño verificado, para no pedirlos aparte al abrir el menú
+// Clubes del usuario como dueño o encargado, para no pedirlos aparte al abrir el menú
 async function getOwnedClubs(sql, userId) {
-  return sql`SELECT id, name, photo_url FROM clubs WHERE owner_id = ${userId} ORDER BY name ASC`;
+  return sql`
+    SELECT c.id, c.name, c.photo_url, (c.owner_id = ${userId}) AS is_owner, cs.perms
+    FROM clubs c
+    LEFT JOIN club_staff cs ON cs.club_id = c.id AND cs.user_id = ${userId}
+    WHERE c.owner_id = ${userId} OR cs.user_id IS NOT NULL
+    ORDER BY c.name ASC
+  `;
 }
 
 // ── Mailer ────────────────────────────────────────────────────────────────────
@@ -202,7 +208,7 @@ const sessionUser = (row) => Object.fromEntries(SESSION_FIELDS.map((k) => [k, ro
 const PROFILE_COLUMNS = `id, email, email_verified_at, name, first_name, last_name, username, username_changed_at,
   avatar_url, role, created_at, onboarding_role, category, level_score, advanced_stats_public,
   nationality, birth_date, gender, doc_type, doc_number, whatsapp, whatsapp_public,
-  instagram, twitter, facebook, website, hand, side,
+  instagram, twitter, facebook, website, hand, side, mail_bookings, mail_reminders,
   country, province, locality, street, street_number, postal_code, emergency_contacts,
   (password_hash IS NOT NULL) AS has_password, (google_id IS NOT NULL) AS has_google, google_email`;
 

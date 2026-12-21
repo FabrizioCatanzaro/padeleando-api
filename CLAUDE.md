@@ -10,6 +10,8 @@ The **React frontend lives in a separate repo** (`c:\Users\Fabry\Programacion\pa
 
 ## Current Status (updated 2026-12-20)
 
+- **In progress: Clubes base** — branch `feat/clubes-base` (both repos), stage A of the plan Club (Project doc `claude/plan-club.md`). Province and locality on clubs, filters, the request with owner claim and the location review (see [Ubicación de clubes](#ubicación-de-clubes)). Schema tested on the Neon branch `clubes-base-dev`.
+- **In progress: Reservas v2** — branch `feat/reservas-v2` (both repos), stage B of the club plan (Project doc `claude/plan-club.md`). B1 and B2 done: price bands, courts without light and the light fee (see [Precios de reservas](#precios-de-reservas)); club staff with permissions by area (see [Encargados de club](#encargados-de-club)). B3 done: online full payment, deposit or pay at the club, 10-min hold, cancellation deadline and refunds (see [Cobro de reservas](#cobro-de-reservas)). B4 done: weekly fixed turns (see [Turnos fijos](#turnos-fijos)). B5 done: booking mails, 24 h reminder and daily agenda (see [Avisos de reservas](#avisos-de-reservas)). B6 done: club panel endpoints (see [Panel del club](#panel-del-club)).
 - **In progress: Panel de admin** — branch `feat/admin` (both repos). New admin endpoints, broadcast by segment, `users.last_seen_at` and `admin_actions` (see [Panel de admin](#panel-de-admin)). Plan: Project doc `claude/admin-plan.md`. Queries tested on the Neon branch `admin-dev`.
 - **In progress: Vista del torneo** — branch `feat/torneo-vista` (both repos), the seven stages done: the live match lives on the server (see [En vivo](#en-vivo)), and the tournament and public-view GETs answer in one round with the viewer seed (see [HTTP behavior](#http-behavior)). Plan: Project doc `claude/torneo-vista-plan.md`. Mockups: https://claude.ai/artifact/PV5BG3fPkNN1TXBDZyN9We. `matches.started_at` is already in production; the Neon branch `torneo-vista-dev` was deleted.
 - **In progress: Perfil de club** — branch `feat/club-perfil` (both repos), pending the real test. Services, email, floor color, gallery, follows, the Resumen data in `GET /clubs/:id/events` and bookings after midnight (see [Perfil de club](#perfil-de-club)). Schema tested on the Neon branch `club-perfil-dev`.
@@ -76,6 +78,7 @@ There is **no linter** in this repo. `npm test` runs the unit tests in `test/` (
 | `RESEND_API_KEY` / `MAIL_FROM` | Outbound email |
 | `RESEND_WEBHOOK_SECRET` / `INBOUND_FORWARD_TO` / `INBOUND_FORWARD_FROM` | Inbound email webhook (`/api/emails/webhook`) |
 | `SURVEY_URL` | Link in the account-deletion goodbye email (falls back to `FRONTEND_URL`) |
+| `CRON_SECRET` | Shared secret for `POST /api/cron/bookings` (header `x-cron-secret`); also a GitHub Actions secret |
 | `CLOUDINARY_CLOUD_NAME` / `CLOUDINARY_API_KEY` / `CLOUDINARY_API_SECRET` | Image uploads |
 | `MP_ACCESS_TOKEN` | Mercado Pago — platform's own token (subscriptions, and reading payments made through connected clubs) |
 | `MP_CLIENT_ID` / `MP_CLIENT_SECRET` | Mercado Pago Application (OAuth Connect), for clubs linking their own MP account |
@@ -286,6 +289,64 @@ Route sizes are uneven on purpose: `groups.js` (~1.2k lines) and `tournaments.js
 - `admin_actions` records grant, extend, revoke, gender, username and delete, with the target and a small `detail`. The sheet shows the last 10.
 - `/me/summary` adds `admin_pending` only for admins, with the same four counts as the inbox.
 - `PATCH /clubs/requests/:id` takes an optional `rejection_reason` (in the notification too); `GET /clubs/requests` returns it, the club's current location and a `similar_club` for new ones.
+
+### Ubicación de clubes
+
+- `clubs.province_id` (Georef, 2 digits), `province`, `department` (partido), `locality`, `location_review` and `location_checked_at`. Every rule lives in `lib/clubLocation.js` (tested): `parseClubLocation` takes all or nothing, `parseLocationFilter` reads `?province_id&locality` (a locality alone doesn't filter), `addressMatchesLocality` compares by whole words without accents.
+- `GET /clubs`, `GET /friendlies` and `GET /padeleros/organizers` filter by `?province_id&locality`. An organizer belongs to the locality of the clubs of their tournaments in the last 90 days. `/friendlies/localities` now groups by the real locality.
+- `POST /clubs/requests` takes JSON or multipart with the body in `data` (`lib/clubRequest.js#requestBody`). A new club needs lat/lon, province and locality. `owner: true` adds the claim (`relationship` `dueno`/`encargado`, `phone`, optional `note`) and the 3 photos; they go to Cloudinary and to `club_requests.owner_claim`.
+- `GET /clubs/requests` returns `owner_claim` and `similar_club` by name or within 300 m (`SIMILAR_CLUB_METERS`), with `distance_m`.
+- Approving takes the admin's province and locality over the proposed ones. With a claim, `assign_owner: true` creates the club with `owner_id` and an approved `club_claims` row; without it, the claim is stored as rejected. The requester gets a notification and the mail `ClubRequestDecision` (`lib/clubRequestMail.js`).
+- Georef is called from the browser, not from here. `PATCH /admin/clubs/locations` saves a batch (only clubs without province) and computes `location_review`; `POST /admin/clubs/locations/confirm` (ids or all) and `PATCH /admin/clubs/:id/location` clear it. `GET /admin/clubs/locations` lists the clubs to complete and to review.
+- `/me/summary` returns `zone` (`lib/profile.js#profileZone`): the user's province and locality, only for Argentina, never the address.
+
+### Precios de reservas
+
+- `lib/bookingPrice.js` (pure, tested; mirror in the front's `utils/bookingPrice.js`) prices every booking. Each 30-min slot takes the first band that applies (`club_price_bands`, in `sort_order`); outside the bands it takes the court's `price_30`/`price_60`. Each run of slots with the same source is priced in 60-min blocks plus one loose 30.
+- A band has ISO weekdays (1 Monday … 7 Sunday), `start_time`, an optional `end_time` (none = until midnight; lower than the start = crosses midnight), `court_ids` (empty = every court), its own prices and `with_light`.
+- `PUT /api/clubs/:id/pricing` (`requireClubManage`) replaces the bands in the order received and `clubs.light_fee`. With `court_prices` (`parseCourtPrices`: courts of the club only) it also sets each court's `price_30`/`price_60` in the same round and answers them back; the panel loads the court prices only there. `GET /clubs/:id` returns `price_bands` and `light_fee`.
+- `club_courts.no_light_from`: a court without light can't be booked from that time until 6:00 (`isDark`). `POST /bookings` answers 400; the manual block doesn't check it.
+- `clubs.light_fee` is per hour and is added by hand when collecting at the club; it never enters the online price.
+- `clubs.booking_horizon_days` (`BOOKING_HORIZON_OPTIONS` in `lib/bookingSlots.js`, default 14) limits `POST /bookings`. The manual block has no horizon.
+
+### Encargados de club
+
+- `club_staff` (`perms` from `STAFF_PERMS`: `reservas`, `caja`, `stock`, `config`) and `club_staff_invitations` (user, email or link; tokens resolve and accept through `/api/invites/*` with `kind: 'club_staff'`). Routes in `routes/clubStaff.js`; pure rules in `lib/clubStaff.js`, with tests.
+- Guards (`middleware/access.js`) resolve owner, admin and the viewer's `perms` in one query: `requireClubManage` = `config`, `requireClubBookingManage` = `reservas` (admin only for clubs without owner), `requireClubOwner` = Mercado Pago.
+- Staff is free while `CLUB_PLAN_ENABLED` is false; after that, only with the owner's Club plan (`canHaveStaff`, 403 `plan_limit`). Removing the plan never removes staff.
+- `bookings.created_by` and `decided_by` record who blocked or decided a booking.
+- Notifications: `club_staff_invite` (body = club name, `staff_invite_status` joined on read) and `club_staff_joined` (entity = club, body = perms).
+
+### Cobro de reservas
+
+- Pure rules in `lib/bookingPolicy.js` (tested; mirror in the front's `utils/bookingPolicy.js`): `payConfig`, `payOptions`, `depositAmount`, `bookingPlan`, `cancelUntil`, `refundOnCancel`, `parsePayConfig`. MP side in `lib/bookingPayment.js`: `createBookingCheckout` (club's own token, expires with the hold, no cash or ATM), `expireHolds`, `refundBooking`.
+- Club settings: `booking_auto_confirm`, `booking_pay_full`, `booking_pay_deposit` (+ `booking_deposit_type` `percent`/`amount` and `booking_deposit_value`), `booking_pay_club`, `booking_cancel_hours`. A NULL `booking_pay_full`/`booking_pay_club` means "as before B3": full payment when MP is linked, pay at the club otherwise. Paying online needs MP linked, `can_collect_online` and a price; otherwise the only option is the club.
+- `POST /clubs/:id/bookings` takes `pay` (`full`, `deposit`, `club`). Online: status `awaiting_payment` with `hold_until` (10 min), which blocks the slot (both unique indexes cover it) and is shown as `confirmed` in the public GET. Holds expire on read (`expireHolds` before inserting; `expired` status). Club: `pending`, or `confirmed` with auto-confirm. Each row stores `pay_mode`, `online_amount`, `deposit_amount` (kept on a late cancel), `balance_amount` and `cancel_until`.
+- The webhook (`applyBookingPayment`) confirms on an approved payment, even after the hold expired if the slot is still free; if the slot was taken it rejects the booking and refunds everything. It notifies the owner and the `reservas` staff.
+- `GET /api/bookings/mine` returns `closed_by` on a rejected group: `me` (the player cancelled), `club` (the club rejected or freed it) or null (older rows).
+- Cancel: the player (`PATCH /api/bookings/mine/:groupId`) gets everything back before `cancel_until`; after it the club keeps the deposit (or everything paid when no deposit was configured). The club freeing a booking always refunds everything. Refunds never throw: `refund_status` `refunded`/`refund_failed`.
+- `PATCH /clubs/:id/bookings/:groupId` with `{ balance_paid: true }` marks the balance collected (`balance_paid_at`, `balance_paid_by`) until the till exists.
+
+### Turnos fijos
+
+- `club_fixed_turns` (court, ISO weekday, `start_time`, `slots` of 30 min, account or guest name, `starts_on`, optional `ends_on`) and `club_fixed_turn_skips` (one row per exception: `salteada` by the club, `aviso` when the player won't come, `liberada` when the club frees an aviso). Dates are computed, never stored. Pure rules in `lib/fixedTurns.js`, with tests. A fixed turn never crosses midnight.
+- `routes/fixedTurns.js`: `GET/POST /clubs/:id/fixed-turns` (`preview: true` returns the next dates and the bookings they clash with; creating needs every clash in `skip_dates`; two fixed turns can't overlap), `PATCH .../:turnId` (client, court, day, time or end date; same `preview`/`skip_dates` flow; a started turn changes from today and a new weekday drops its future exceptions), `POST .../:turnId/dates/:date` (`skip`, `release`, `restore`), `DELETE .../:turnId` (ends it yesterday, or deletes it if it hadn't started). Player: `GET /api/bookings/fixed`, `POST`/`DELETE /api/bookings/fixed/:turnId/absence`.
+- `loadFixedTurns` (one query) feeds the public `GET /clubs/:id/bookings`, which appends virtual `confirmed` rows with `fixed: true`, and the conflict check of `POST /bookings` and the manual block (409).
+- Fixed turns are paid at the club, never online. Notifications: `fixed_turn_created` and `fixed_turn_absence` (owner and `reservas` staff).
+
+### Avisos de reservas
+
+- `lib/bookingMail.js`: pure texts (`bookingMailContent`, `agendaContent`, tested) and `notifyBooking(sql, event, groupId, extra)`, which never throws and is called without awaiting. Channels live in `CHANNELS` (mail only today; WhatsApp goes there). Templates `emails/BookingNotice.jsx` and `emails/ClubAgenda.jsx`.
+- Player events (only accounts with an email): `requested`, `confirmed`, `paid`, `rejected`, `cancelled_club`, `cancelled_player`, `reminder`. Club events `club_new` and `club_cancelled` go to the owner and `reservas` staff only with `clubs.booking_mail_each` (off by default).
+- Players opt out with `users.mail_bookings` and `users.mail_reminders` (Editar perfil › Avisos, `PATCH /auth/me`). Every player mail carries a signed link (`lib/mailUnsubscribe.js`, never expires, turns off one kind) to `GET /api/mail/unsubscribe` (redirects to the front's `/mails/baja`) plus `List-Unsubscribe` headers for the one-click `POST`.
+- `POST /api/cron/bookings` (header `x-cron-secret` = `CRON_SECRET`, `routes/cron.js`) expires holds, sends the 24 h reminders (`bookings.reminder_sent_at`; never for a booking made less than 24 h before) and, from 20:00 Argentina time, tomorrow's agenda once per club and day (`clubs.agenda_sent_on`, `clubs.booking_daily_mail`, fixed turns included; nothing is sent for an empty day). Rows are claimed with the same UPDATE that marks them, so overlapping runs don't repeat mails.
+- `.github/workflows/booking-cron.yml` calls it every 15 minutes. It needs the `CRON_SECRET` secret in the repo (and optionally the `API_URL` variable).
+
+### Panel del club
+
+- `GET /clubs/:id/agenda?date=` (`requireClubBookingManage`, no-store) feeds the front's `/club/:id/panel` in one round: the day's booking rows (and the early morning of the next day) with names and payments, the fixed-turn dates that block (`fixed`), the upcoming pending groups (`pending`, 30 max) and the upcoming absence notices (`avisos`).
+- `PATCH /clubs/:id/booking-settings` (`requireClubManage`) saves only the booking settings (`parsePayConfig` + horizon). Use it from the panel: `PUT /clubs/:id` rewrites the club's whole data.
+- Club mails link to the panel (`/club/:id/panel`).
 
 ### HTTP behavior
 

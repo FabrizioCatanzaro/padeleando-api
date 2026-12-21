@@ -15,8 +15,10 @@ import { ANON_ID } from '../lib/deleteUser.js';
 import { normalizeLive } from '../lib/live.js';
 import { playedRowsQueries } from '../lib/profileQueries.js';
 import { sumPlayed } from '../lib/profileStats.js';
+import { parseClubLocation, addressMatchesLocality, hasLocation } from '../lib/clubLocation.js';
 import {
   AR_TZ, USER_FILTERS, USER_SORTS, TOURNAMENT_STATUS, TOURNAMENT_SORTS, CLUB_FILTERS, SIGNUP_OPEN, BRACKET_PLAYED_PATH,
+  parseLocationBatch, LOCATION_BATCH_MAX,
   parseUserList, parseTournamentList, parseClubList, parsePage, parseSegment, segmentWhere, segmentDetail, recentFeed,
 } from '../lib/adminPanel.js';
 
@@ -351,7 +353,7 @@ router.get('/tournaments', async (req, res, next) => {
 const CLUB_FROM = `
   FROM clubs c
   LEFT JOIN users u ON u.id = c.owner_id
-  WHERE ($1::text IS NULL OR c.name ILIKE $1 OR c.location_name ILIKE $1)`;
+  WHERE ($1::text IS NULL OR c.name ILIKE $1 OR c.location_name ILIKE $1 OR c.locality ILIKE $1)`;
 
 // ── GET /api/admin/clubs ─────────────────────────────────────────────────────
 // q, filter (todos|con_dueno|sin_dueno|reservas|mercado_pago|sin_ubicacion), page, limit. Suma los pendientes de revisión.
@@ -366,6 +368,7 @@ router.get('/clubs', async (req, res, next) => {
       sql.query(`
         SELECT
           c.id, c.name, c.location_name, c.photo_url, (c.lat IS NOT NULL AND c.lon IS NOT NULL) AS has_location,
+          c.province, c.locality, c.location_review,
           (c.mp_access_token IS NOT NULL) AS mercado_pago, c.courts,
           u.id AS owner_id, u.username AS owner_username, u.name AS owner_name, u.avatar_url AS owner_avatar_url,
           (SELECT COUNT(*)::int FROM club_courts cc WHERE cc.club_id = c.id AND cc.active) AS active_courts,
@@ -381,10 +384,84 @@ router.get('/clubs', async (req, res, next) => {
       sql`
         SELECT
           (SELECT COUNT(*)::int FROM club_requests WHERE status = 'pending') AS requests,
-          (SELECT COUNT(*)::int FROM club_claims WHERE status = 'pending') AS claims
+          (SELECT COUNT(*)::int FROM club_claims WHERE status = 'pending') AS claims,
+          (SELECT COUNT(*)::int FROM clubs WHERE location_review) AS locations,
+          (SELECT COUNT(*)::int FROM clubs WHERE province_id IS NULL AND lat IS NOT NULL AND lon IS NOT NULL) AS unlocated
       `,
     ]);
     res.json({ clubs, total: totals[opts.filter], counts: totals, pending, page: opts.page, limit: opts.limit });
+  } catch (err) { next(err); }
+});
+
+// ── GET /api/admin/clubs/locations ───────────────────────────────────────────
+// Clubes con coordenadas y sin provincia (para completar con Georef) y los que quedaron para revisar.
+router.get('/clubs/locations', async (_req, res, next) => {
+  try {
+    const sql = getDb();
+    const [unlocated, review] = await Promise.all([
+      sql`SELECT id, name, location_name, lat, lon FROM clubs
+          WHERE province_id IS NULL AND lat IS NOT NULL AND lon IS NOT NULL ORDER BY name, id`,
+      sql`SELECT id, name, location_name, lat, lon, province_id, province, department, locality FROM clubs
+          WHERE location_review ORDER BY name, id`,
+    ]);
+    res.json({ unlocated, review });
+  } catch (err) { next(err); }
+});
+
+// ── PATCH /api/admin/clubs/locations ─────────────────────────────────────────
+// Guarda lo que Georef devolvió para un lote. Queda para revisar si la dirección no nombra la localidad.
+router.patch('/clubs/locations', async (req, res, next) => {
+  try {
+    const sql = getDb();
+    const items = parseLocationBatch(req.body?.items, parseClubLocation);
+    if (!items.length) return res.json({ updated: 0, review: 0 });
+    const ids = items.map((i) => i.id);
+    const current = await sql`SELECT id, location_name FROM clubs WHERE id = ANY(${ids}) AND province_id IS NULL`;
+    const address = new Map(current.map((c) => [c.id, c.location_name]));
+    const rows = items.filter((i) => address.has(i.id))
+      .map((i) => ({ ...i, review: !addressMatchesLocality(address.get(i.id), i.locality) }));
+    if (!rows.length) return res.json({ updated: 0, review: 0 });
+    const col = (k) => rows.map((r) => r[k]);
+    await sql`
+      UPDATE clubs c SET province_id = v.province_id, province = v.province, department = v.department,
+        locality = v.locality, location_review = v.review, location_checked_at = NOW()
+      FROM unnest(${col('id')}::text[], ${col('province_id')}::text[], ${col('province')}::text[],
+                  ${col('department')}::text[], ${col('locality')}::text[], ${col('review')}::boolean[])
+        AS v(id, province_id, province, department, locality, review)
+      WHERE c.id = v.id AND c.province_id IS NULL
+    `;
+    res.json({ updated: rows.length, review: rows.filter((r) => r.review).length });
+  } catch (err) { next(err); }
+});
+
+// ── POST /api/admin/clubs/locations/confirm ──────────────────────────────────
+// Body { ids } confirma esos clubes como están; sin ids, todos los que están para revisar.
+router.post('/clubs/locations/confirm', async (req, res, next) => {
+  try {
+    const sql = getDb();
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids.filter((i) => typeof i === 'string').slice(0, LOCATION_BATCH_MAX) : null;
+    const rows = ids
+      ? await sql`UPDATE clubs SET location_review = false, location_checked_at = NOW() WHERE location_review AND id = ANY(${ids}) RETURNING id`
+      : await sql`UPDATE clubs SET location_review = false, location_checked_at = NOW() WHERE location_review RETURNING id`;
+    res.json({ confirmed: rows.length });
+  } catch (err) { next(err); }
+});
+
+// ── PATCH /api/admin/clubs/:id/location ──────────────────────────────────────
+// Corrige provincia y localidad de un club y lo saca de la revisión.
+router.patch('/clubs/:id/location', async (req, res, next) => {
+  try {
+    const sql = getDb();
+    const { fields, error } = parseClubLocation(req.body ?? {});
+    if (error || !hasLocation(fields)) return res.status(400).json({ error: error ?? 'Elegí la provincia y la localidad' });
+    const [club] = await sql`
+      UPDATE clubs SET province_id = ${fields.province_id}, province = ${fields.province}, department = ${fields.department},
+        locality = ${fields.locality}, location_review = false, location_checked_at = NOW()
+      WHERE id = ${req.params.id}
+      RETURNING id, name, province_id, province, department, locality
+    `;
+    if (!club) return res.status(404).json({ error: 'Club no encontrado' });
+    res.json(club);
   } catch (err) { next(err); }
 });
 
