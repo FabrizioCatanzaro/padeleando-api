@@ -1,10 +1,11 @@
 import { Router } from 'express';
-import { getDb } from '../db.js';
+import { getDb, withTransaction } from '../db.js';
 import { uid } from '../uid.js';
 import { requireAuth } from '../middleware/auth.js';
 import { requireClubCash } from '../middleware/access.js';
 import { parseOpen, parseMovement, expectedByMethod, closeSummary } from '../lib/cashRegister.js';
 import { loadShop } from './clubShop.js';
+import { parseSale } from '../lib/clubSales.js';
 
 const router = Router();
 const money = (v) => (v == null ? null : Number(v));
@@ -147,6 +148,60 @@ router.post('/clubs/:id/cash/sessions/:sessionId/close', requireAuth, requireClu
     `;
     if (!closed) return res.status(409).json({ error: 'Entró un movimiento mientras cerrabas. Revisá el arqueo.' });
     res.json({ ...(await loadCash(sql, clubId)), closed: { id: sessionId, difference: sum.difference, withdrawn: sum.withdrawn, next_float: sum.next_float } });
+  } catch (err) { next(err); }
+});
+
+// POST /api/clubs/:id/cash/sales: venta de mostrador cobrada en un turno abierto
+router.post('/clubs/:id/cash/sales', requireAuth, requireClubCash, async (req, res, next) => {
+  try {
+    const sql = getDb();
+    const clubId = req.params.id;
+    const sessionId = req.body?.session_id ?? null;
+    const [[session], products, extras, methods] = await Promise.all([
+      sql`SELECT id, register_id FROM club_cash_sessions WHERE id = ${sessionId} AND club_id = ${clubId} AND closed_at IS NULL`,
+      sql`SELECT id, name, price, track_stock, register_ids, active FROM club_products WHERE club_id = ${clubId}`,
+      sql`SELECT id, name, price FROM club_extras WHERE club_id = ${clubId} AND active`,
+      sql`SELECT id FROM club_payment_methods WHERE club_id = ${clubId} AND active AND kind <> 'account'`,
+    ]);
+    if (!session) return res.status(409).json({ error: 'La caja está cerrada' });
+    const { sale, error, code, total } = parseSale(req.body, {
+      products: new Map(products.map((p) => [p.id, p])), extras: new Map(extras.map((e) => [e.id, e])),
+      methodIds: methods.map((m) => m.id), registerId: session.register_id,
+    });
+    if (error) return res.status(code ? 409 : 400).json({ error, code, total });
+
+    const saleId = uid();
+    const stock = await withTransaction(async (client) => {
+      const open = await client.query('SELECT 1 FROM club_cash_sessions WHERE id = $1 AND closed_at IS NULL FOR UPDATE', [session.id]);
+      if (!open.rowCount) return null;
+      await client.query(
+        'INSERT INTO club_sales (id, club_id, session_id, register_id, total, summary, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+        [saleId, clubId, session.id, session.register_id, sale.total, sale.summary, req.user.id],
+      );
+      await client.query(
+        `INSERT INTO club_sale_items (id, sale_id, club_id, product_id, name, unit_price, qty, extras, removals, note, line_total, unlisted, sort_order)
+         SELECT x.id, $1, $2, x.product_id, x.name, x.unit_price, x.qty, x.extras, x.removals, x.note, x.line_total, x.unlisted, x.sort_order
+         FROM jsonb_to_recordset($3::jsonb) AS x(id text, product_id text, name text, unit_price numeric, qty int, extras jsonb, removals jsonb, note text, line_total numeric, unlisted boolean, sort_order int)`,
+        [saleId, clubId, JSON.stringify(sale.items.map((i, n) => ({ ...i, id: uid(), sort_order: n })))],
+      );
+      await client.query(
+        `INSERT INTO club_cash_movements (id, club_id, session_id, kind, method_id, amount, note, ref_type, ref_id, created_by)
+         SELECT x.id, $1, $2, 'sale', x.method_id, x.amount, $3, 'sale', $4, $5
+         FROM jsonb_to_recordset($6::jsonb) AS x(id text, method_id text, amount numeric)`,
+        [clubId, session.id, sale.summary, saleId, req.user.id, JSON.stringify(sale.payments.map((p) => ({ ...p, id: uid() })))],
+      );
+      if (!sale.stock.length) return [];
+      const r = await client.query(
+        `UPDATE club_products p SET stock_qty = p.stock_qty - x.qty, updated_at = NOW()
+         FROM jsonb_to_recordset($2::jsonb) AS x(id text, qty int)
+         WHERE p.id = x.id AND p.club_id = $1
+         RETURNING p.id, p.stock_qty`,
+        [clubId, JSON.stringify(sale.stock.map(([id, qty]) => ({ id, qty })))],
+      );
+      return r.rows;
+    });
+    if (!stock) return res.status(409).json({ error: 'La caja se cerró mientras cobrabas' });
+    res.status(201).json({ ...(await loadCash(sql, clubId)), sale: { id: saleId, total: sale.total }, stock });
   } catch (err) { next(err); }
 });
 

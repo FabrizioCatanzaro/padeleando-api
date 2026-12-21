@@ -1304,3 +1304,34 @@ CREATE TABLE IF NOT EXISTS club_cash_movements (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_cash_movements_session ON club_cash_movements(session_id, created_at);
+
+-- Etapa C · ventas: cada venta cuelga del turno de caja; sus pagos son movimientos 'sale'
+CREATE TABLE IF NOT EXISTS club_sales (
+  id          TEXT PRIMARY KEY,
+  club_id     TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  session_id  TEXT NOT NULL REFERENCES club_cash_sessions(id) ON DELETE CASCADE,
+  register_id TEXT NOT NULL REFERENCES club_registers(id) ON DELETE CASCADE,
+  total       NUMERIC(12,2) NOT NULL CHECK (total >= 0),
+  summary     TEXT NOT NULL,
+  created_by  TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_club_sales_club ON club_sales(club_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_club_sales_session ON club_sales(session_id);
+CREATE TABLE IF NOT EXISTS club_sale_items (
+  id         TEXT PRIMARY KEY,
+  sale_id    TEXT NOT NULL REFERENCES club_sales(id) ON DELETE CASCADE,
+  club_id    TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  product_id TEXT REFERENCES club_products(id) ON DELETE SET NULL,
+  name       TEXT NOT NULL,
+  unit_price NUMERIC(12,2) NOT NULL CHECK (unit_price >= 0),
+  qty        INT NOT NULL CHECK (qty > 0),
+  extras     JSONB NOT NULL DEFAULT '[]',
+  removals   JSONB NOT NULL DEFAULT '[]',
+  note       TEXT,
+  line_total NUMERIC(12,2) NOT NULL CHECK (line_total >= 0),
+  unlisted   BOOLEAN NOT NULL DEFAULT false,
+  sort_order INT NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_club_sale_items_sale ON club_sale_items(sale_id);
+CREATE INDEX IF NOT EXISTS idx_club_sale_items_product ON club_sale_items(product_id) WHERE product_id IS NOT NULL;
