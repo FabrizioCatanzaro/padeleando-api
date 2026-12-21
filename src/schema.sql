@@ -1134,3 +1134,6 @@ CREATE TABLE IF NOT EXISTS club_staff_invitations (
 CREATE INDEX IF NOT EXISTS idx_club_staff_inv_club ON club_staff_invitations(club_id) WHERE status = 'pending';
 ALTER TABLE bookings ADD COLUMN IF NOT EXISTS created_by TEXT REFERENCES users(id) ON DELETE SET NULL;
 ALTER TABLE bookings ADD COLUMN IF NOT EXISTS decided_by TEXT REFERENCES users(id) ON DELETE SET NULL;
+
+-- Reservas v2 · anticipación máxima para reservar, en días
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS booking_horizon_days INT NOT NULL DEFAULT 14;

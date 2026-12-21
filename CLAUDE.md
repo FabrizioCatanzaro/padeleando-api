@@ -306,6 +306,7 @@ Route sizes are uneven on purpose: `groups.js` (~1.2k lines) and `tournaments.js
 - `PUT /api/clubs/:id/pricing` (`requireClubManage`) replaces the bands in the order received and `clubs.light_fee`. `GET /clubs/:id` returns `price_bands` and `light_fee`.
 - `club_courts.no_light_from`: a court without light can't be booked from that time until 6:00 (`isDark`). `POST /bookings` answers 400; the manual block doesn't check it.
 - `clubs.light_fee` is per hour and is added by hand when collecting at the club; it never enters the online price.
+- `clubs.booking_horizon_days` (`BOOKING_HORIZON_OPTIONS` in `lib/bookingSlots.js`, default 14) limits `POST /bookings`. The manual block has no horizon.
 
 ### Encargados de club
 

@@ -9,7 +9,7 @@ import { uploadClubPhoto, uploadClubHeader, uploadClubClaimPhotos } from '../mid
 import { uploadBuffer, deleteByPublicId } from '../lib/cloudinary.js';
 import { countBracketPlayed } from '../lib/profileStats.js';
 import { arNow } from '../lib/friendlies.js';
-import { expandBookingSlots, withinHorizon, addDaysStr, hasStarted } from '../lib/bookingSlots.js';
+import { expandBookingSlots, withinHorizon, addDaysStr, hasStarted, parseBookingHorizon, DEFAULT_BOOKING_HORIZON } from '../lib/bookingSlots.js';
 import { parseClubExtras, parseCourtExtras, COURT_WALL_TYPES, clubPhotoLimit } from '../lib/clubProfile.js';
 
 const CLUB_PLANS = plansWith('club');
@@ -529,7 +529,7 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
         c.contact_phone, c.contact_whatsapp,
         c.location_name, c.lat, c.lon, c.courts, c.slot_minutes, c.schedule, c.created_at,
         c.amenities, c.amenities_other, c.contact_email,
-        c.province_id, c.province, c.department, c.locality, c.light_fee,
+        c.province_id, c.province, c.department, c.locality, c.light_fee, c.booking_horizon_days,
         (c.owner_id IS NOT NULL)          AS has_owner,
         COALESCE(c.owner_id = ${viewerId}, false) AS is_owner,
         c.owner_visible,
@@ -848,6 +848,8 @@ router.put('/:id', requireAuth, requireClubManage, async (req, res, next) => {
     const extras = parseClubExtras(req.body);
     if (extras.error) return res.status(400).json({ error: extras.error });
     const x = extras.fields;
+    const horizon = parseBookingHorizon(req.body?.booking_horizon_days);
+    if (horizon.error) return res.status(400).json({ error: horizon.error });
     const locParsed = parseClubLocation(req.body);
     if (locParsed.error) return res.status(400).json({ error: locParsed.error });
     const sentLoc = hasLocation(locParsed.fields) ? locParsed.fields : null;
@@ -882,6 +884,7 @@ router.put('/:id', requireAuth, requireClubManage, async (req, res, next) => {
         amenities        = CASE WHEN ${'amenities' in x}::boolean THEN ${x.amenities ?? []}::text[] ELSE amenities END,
         amenities_other  = CASE WHEN ${'amenities_other' in x}::boolean THEN ${x.amenities_other ?? null} ELSE amenities_other END,
         contact_email    = CASE WHEN ${'contact_email' in x}::boolean THEN ${x.contact_email ?? null} ELSE contact_email END,
+        booking_horizon_days = COALESCE(${horizon.value ?? null}::int, booking_horizon_days),
         province_id      = CASE WHEN ${!!adminLoc}::boolean THEN ${sentLoc?.province_id ?? null} ELSE province_id END,
         province         = CASE WHEN ${!!adminLoc}::boolean THEN ${sentLoc?.province ?? null} ELSE province END,
         department       = CASE WHEN ${!!adminLoc}::boolean THEN ${sentLoc?.department ?? null} ELSE department END,
@@ -891,7 +894,7 @@ router.put('/:id', requireAuth, requireClubManage, async (req, res, next) => {
       WHERE id = ${req.params.id}
       RETURNING id, name, photo_url, header_url, social_links, contact_phone, contact_whatsapp,
       location_name, lat, lon, courts, slot_minutes, schedule, owner_visible, created_at,
-      amenities, amenities_other, contact_email, province_id, province, department, locality
+      amenities, amenities_other, contact_email, province_id, province, department, locality, booking_horizon_days
     `;
 
     let pendingIdentityRequestId = null;
@@ -1467,7 +1470,6 @@ router.post('/mercadopago/webhook', async (req, res) => {
 });
 
 // Reservas: pending no bloquea, solo confirmed; la duración sale de clubs.slot_minutes, no del body
-const BOOKING_HORIZON_DAYS = 7;
 
 function isValidDateStr(s) {
   return typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(s));
@@ -1480,7 +1482,7 @@ function todayStr() {
 router.get('/:id/bookings', optionalAuth, async (req, res, next) => {
   try {
     const from = isValidDateStr(req.query.from) ? req.query.from : todayStr();
-    const to   = isValidDateStr(req.query.to)   ? req.query.to   : addDaysStr(todayStr(), BOOKING_HORIZON_DAYS - 1);
+    const to   = isValidDateStr(req.query.to)   ? req.query.to   : addDaysStr(todayStr(), DEFAULT_BOOKING_HORIZON - 1);
     const sql = getDb();
     // status distingue "confirmed" (bloquea) de "pending" (aviso de demanda)
     const bookings = await sql`
@@ -1602,7 +1604,7 @@ async function cancelOverlappingPending({ sql, clubId, confirmedRows, excludeGro
     const reason = 'El club confirmó otra reserva para este mismo horario.';
     await sql`
       UPDATE bookings
-      SET status = 'rejected', decision_reason = ${reason}, decided_at = NOW()
+      SET status = 'rejected', decision_reason = ${reason}, decided_at = NOW(), decided_by = ${actorId}
       WHERE club_id = ${clubId} AND group_id = ANY(${groupIds}) AND status = 'pending'
     `;
 
@@ -1636,13 +1638,13 @@ router.post('/:id/bookings', optionalAuth, async (req, res, next) => {
     if (!isValidDateStr(req.body?.date)) return res.status(400).json({ error: 'Fecha inválida' });
 
     const sql = getDb();
-    const [club] = await sql`SELECT id, name, owner_id, slot_minutes, mp_access_token FROM clubs WHERE id = ${req.params.id}`;
+    const [club] = await sql`SELECT id, name, owner_id, slot_minutes, mp_access_token, booking_horizon_days FROM clubs WHERE id = ${req.params.id}`;
     if (!club) return res.status(404).json({ error: 'Club no encontrado' });
 
     const { items, error: slotsError } = expandBookingSlots(req.body.date, req.body?.slots, club.slot_minutes, MAX_SLOTS_PER_BOOKING);
     if (slotsError) return res.status(400).json({ error: slotsError });
-    if (!withinHorizon(req.body.date, items[0].start_time, todayStr(), BOOKING_HORIZON_DAYS)) {
-      return res.status(400).json({ error: `Sólo se puede reservar dentro de los próximos ${BOOKING_HORIZON_DAYS} días` });
+    if (!withinHorizon(req.body.date, items[0].start_time, todayStr(), club.booking_horizon_days)) {
+      return res.status(400).json({ error: `Sólo se puede reservar dentro de los próximos ${club.booking_horizon_days} días` });
     }
     if (hasStarted(items[0], arNow())) return res.status(400).json({ error: 'Ese horario ya pasó' });
 

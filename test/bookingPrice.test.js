@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { isoWeekday, bandApplies, isDark, blockPrice, bookingPrice, parseBands, parseNoLightFrom, parseLightFee } from '../src/lib/bookingPrice.js';
+import { parseBookingHorizon } from '../src/lib/bookingSlots.js';
 
 const C1 = { id: 'c1', price_30: 20000, price_60: 36000 };
 const NOCHE = { id: 'b1', days: [1, 2, 3, 4, 5], start_time: '19:00', end_time: null, court_ids: ['c1', 'c2'], price_30: 24000, price_60: 42000, with_light: true };
@@ -76,4 +77,10 @@ test('valida franjas y descarta canchas ajenas', () => {
   assert.deepEqual(parseLightFee('4000'), { value: 4000 });
   assert.deepEqual(parseLightFee(''), { value: null });
   assert.ok(parseLightFee('-1').error);
+});
+
+test('anticipación entre las opciones del club', () => {
+  assert.deepEqual(parseBookingHorizon('30'), { value: 30 });
+  assert.deepEqual(parseBookingHorizon(undefined), { value: undefined });
+  assert.ok(parseBookingHorizon(10).error);
 });
