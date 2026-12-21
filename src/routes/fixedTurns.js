@@ -69,6 +69,34 @@ router.get('/clubs/:id/fixed-turns', requireAuth, requireClubBookingManage, asyn
   } catch (err) { next(err); }
 });
 
+// Cancha, choques con reservas y con otros turnos fijos para un turno nuevo o editado
+async function checkFixedTurn(sql, clubId, f, { excludeId = null, from }) {
+  const today = arNow().date;
+  const horizon = addDaysStr(today, FIXED_HORIZON_DAYS);
+  const last = f.ends_on && f.ends_on < horizon ? f.ends_on : horizon;
+  const dates = turnDates(f, from, last).map((d) => d.date);
+  const times = turnSlotTimes(f);
+  const [[court], others, clashes] = await Promise.all([
+    sql`SELECT id, name FROM club_courts WHERE id = ${f.court_id} AND club_id = ${clubId} AND active = true`,
+    sql`SELECT id, court_id, weekday, start_time, slots, starts_on, ends_on, COALESCE(guest_name, (SELECT name FROM users WHERE id = user_id)) AS who
+        FROM club_fixed_turns WHERE club_id = ${clubId} AND court_id = ${f.court_id} AND weekday = ${f.weekday}
+          AND (ends_on IS NULL OR ends_on >= ${from}) AND id IS DISTINCT FROM ${excludeId}`,
+    sql`SELECT DISTINCT ON (b.date) b.date, b.guest_name, b.status
+        FROM bookings b
+        WHERE b.club_id = ${clubId} AND b.court_id = ${f.court_id} AND b.date = ANY(${dates}::date[])
+          AND to_char(b.start_time, 'HH24:MI') = ANY(${times})
+          AND (b.status IN ('pending', 'confirmed') OR (b.status = 'awaiting_payment' AND b.hold_until > NOW()))
+        ORDER BY b.date, b.status`,
+  ]);
+  if (!court) return { error: 'Cancha no válida', status: 400 };
+  const overlap = others.find((o) => turnsOverlap(o, { ...f, starts_on: from }));
+  if (overlap) return { error: `Ya hay un turno fijo de ${overlap.who ?? 'otra persona'} en ese horario`, status: 409 };
+  return { court, dates, conflicts: clashes.map((c) => ({ date: c.date, who: c.guest_name, status: c.status })) };
+}
+
+const publicUser = (u) => u && { id: u.id, name: u.name, username: u.username, avatar_url: u.avatar_url };
+const skipSet = (body, dates) => new Set(Array.isArray(body?.skip_dates) ? body.skip_dates.filter((d) => dates.includes(d)) : []);
+
 // POST /api/clubs/:id/fixed-turns: con preview devuelve fechas y choques sin crear nada
 router.post('/clubs/:id/fixed-turns', requireAuth, requireClubBookingManage, async (req, res, next) => {
   try {
@@ -79,36 +107,17 @@ router.post('/clubs/:id/fixed-turns', requireAuth, requireClubBookingManage, asy
     const { fields: f, error } = parseFixedTurn({ ...req.body, user_id: user?.id ?? null }, today);
     if (error) return res.status(400).json({ error });
 
-    const horizon = addDaysStr(today, FIXED_HORIZON_DAYS);
-    const last = f.ends_on && f.ends_on < horizon ? f.ends_on : horizon;
-    const dates = turnDates(f, f.starts_on, last).map((d) => d.date);
-    const times = turnSlotTimes(f);
-    const [[court], others, clashes] = await Promise.all([
-      sql`SELECT id, name FROM club_courts WHERE id = ${f.court_id} AND club_id = ${req.params.id} AND active = true`,
-      sql`SELECT id, court_id, weekday, start_time, slots, starts_on, ends_on, COALESCE(guest_name, (SELECT name FROM users WHERE id = user_id)) AS who
-          FROM club_fixed_turns WHERE club_id = ${req.params.id} AND court_id = ${f.court_id} AND weekday = ${f.weekday}
-            AND (ends_on IS NULL OR ends_on >= ${f.starts_on})`,
-      sql`SELECT DISTINCT ON (b.date) b.date, b.guest_name, b.status
-          FROM bookings b
-          WHERE b.club_id = ${req.params.id} AND b.court_id = ${f.court_id} AND b.date = ANY(${dates}::date[])
-            AND to_char(b.start_time, 'HH24:MI') = ANY(${times})
-            AND (b.status IN ('pending', 'confirmed') OR (b.status = 'awaiting_payment' AND b.hold_until > NOW()))
-          ORDER BY b.date, b.status`,
-    ]);
-    if (!court) return res.status(400).json({ error: 'Cancha no válida' });
-    const overlap = others.find((o) => turnsOverlap(o, f));
-    if (overlap) return res.status(409).json({ error: `Ya hay un turno fijo de ${overlap.who ?? 'otra persona'} en ese horario` });
-
-    const conflicts = clashes.map((c) => ({ date: c.date, who: c.guest_name, status: c.status }));
-    const skip = new Set(Array.isArray(req.body?.skip_dates) ? req.body.skip_dates.filter((d) => dates.includes(d)) : []);
+    const check = await checkFixedTurn(sql, req.params.id, f, { from: f.starts_on });
+    if (check.error) return res.status(check.status).json({ error: check.error });
+    const { court, dates, conflicts } = check;
     if (req.body?.preview) {
-      return res.json({ starts_on: f.starts_on, dates: dates.slice(0, 8), conflicts, user: user && { id: user.id, name: user.name, username: user.username, avatar_url: user.avatar_url } });
+      return res.json({ starts_on: f.starts_on, dates: dates.slice(0, 8), conflicts, user: publicUser(user) });
     }
+    const skip = skipSet(req.body, dates);
     const pending = conflicts.filter((c) => !skip.has(c.date));
     if (pending.length) return res.status(409).json({ error: 'Hay fechas que chocan con reservas: salteálas para crear el turno', conflicts: pending });
 
     const id = uid();
-    const skipList = [...skip];
     await sql`
       WITH t AS (
         INSERT INTO club_fixed_turns (id, club_id, court_id, weekday, start_time, slots, user_id, guest_name, guest_contact, starts_on, ends_on, created_by)
@@ -117,7 +126,7 @@ router.post('/clubs/:id/fixed-turns', requireAuth, requireClubBookingManage, asy
         RETURNING id
       )
       INSERT INTO club_fixed_turn_skips (turn_id, date, kind, created_by)
-      SELECT t.id, d::date, 'salteada', ${req.user.id} FROM t, unnest(${skipList}::text[]) AS d
+      SELECT t.id, d::date, 'salteada', ${req.user.id} FROM t, unnest(${[...skip]}::text[]) AS d
     `;
     if (f.user_id && f.user_id !== req.user.id) {
       await sql`
@@ -127,6 +136,67 @@ router.post('/clubs/:id/fixed-turns', requireAuth, requireClubBookingManage, asy
       `;
     }
     res.status(201).json({ id });
+  } catch (err) { next(err); }
+});
+
+// PATCH /api/clubs/:id/fixed-turns/:turnId: cliente, cancha, día, horario o vigencia; rige desde hoy
+router.patch('/clubs/:id/fixed-turns/:turnId', requireAuth, requireClubBookingManage, async (req, res, next) => {
+  try {
+    const sql = getDb();
+    const today = arNow().date;
+    const [[turn], user] = await Promise.all([
+      sql`SELECT * FROM club_fixed_turns WHERE id = ${req.params.turnId} AND club_id = ${req.params.id} AND (ends_on IS NULL OR ends_on >= ${today})`,
+      req.body?.user_identifier ? findUser(sql, req.body.user_identifier) : null,
+    ]);
+    if (!turn) return res.status(404).json({ error: 'Turno fijo no encontrado' });
+    if (req.body?.user_identifier && !user) return res.status(404).json({ error: 'No hay una cuenta con ese usuario o email' });
+
+    const started = String(turn.starts_on) < today;
+    const merged = {
+      court_id: turn.court_id, weekday: turn.weekday, start_time: turn.start_time, slots: turn.slots,
+      ends_on: turn.ends_on, guest_name: turn.guest_name, guest_contact: turn.guest_contact,
+      ...req.body,
+      starts_on: started ? today : (req.body?.starts_on ?? String(turn.starts_on)),
+      user_id: 'user_identifier' in (req.body ?? {}) ? (user?.id ?? null) : turn.user_id,
+    };
+    const { fields: f, error } = parseFixedTurn(merged, today);
+    if (error) return res.status(400).json({ error });
+    const startsOn = started && Number(f.weekday) === Number(turn.weekday) ? String(turn.starts_on) : f.starts_on;
+
+    const check = await checkFixedTurn(sql, req.params.id, f, { excludeId: turn.id, from: f.starts_on });
+    if (check.error) return res.status(check.status).json({ error: check.error });
+    const { court, dates, conflicts } = check;
+    if (req.body?.preview) {
+      return res.json({ starts_on: f.starts_on, dates: dates.slice(0, 8), conflicts, user: publicUser(user) });
+    }
+    const skip = skipSet(req.body, dates);
+    const pending = conflicts.filter((c) => !skip.has(c.date));
+    if (pending.length) return res.status(409).json({ error: 'Hay fechas que chocan con reservas: salteálas para guardar el turno', conflicts: pending });
+
+    // Con otro día de la semana, las excepciones futuras ya no corresponden
+    const newDay = Number(f.weekday) !== Number(turn.weekday);
+    await sql`
+      WITH upd AS (
+        UPDATE club_fixed_turns
+        SET court_id = ${f.court_id}, weekday = ${f.weekday}, start_time = ${f.start_time}, slots = ${f.slots},
+            user_id = ${f.user_id}, guest_name = ${f.guest_name}, guest_contact = ${f.guest_contact},
+            starts_on = ${startsOn}, ends_on = ${f.ends_on}
+        WHERE id = ${turn.id}
+      ), del AS (
+        DELETE FROM club_fixed_turn_skips WHERE turn_id = ${turn.id} AND date >= ${today} AND ${newDay}::boolean
+      )
+      INSERT INTO club_fixed_turn_skips (turn_id, date, kind, created_by)
+      SELECT ${turn.id}, d::date, 'salteada', ${req.user.id} FROM unnest(${[...skip]}::text[]) AS d
+      ON CONFLICT (turn_id, date) DO UPDATE SET kind = 'salteada'
+    `;
+    if (f.user_id && f.user_id !== turn.user_id && f.user_id !== req.user.id) {
+      await sql`
+        INSERT INTO notifications (id, user_id, type, actor_id, entity_id, body)
+        VALUES (${uid()}, ${f.user_id}, 'fixed_turn_created', ${req.user.id}, ${req.params.id},
+                ${`${req.accessCtx.name}: turno fijo ${turnText(f)} en ${court.name}.`})
+      `;
+    }
+    res.json({ id: turn.id });
   } catch (err) { next(err); }
 });
 
