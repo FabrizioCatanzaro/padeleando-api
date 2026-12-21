@@ -25,7 +25,7 @@ import {
   zonaStandings, rankClasificados, seedCuadro, seedCuadroDirecto, generateCupBracket, gruposPendientes, ordenarSemillas,
 } from '../lib/copa.js';
 import { PLAYER_PLANS, ORGANIZER_PLANS } from '../lib/planCatalog.js';
-import { onlinePriceError } from '../lib/commission.js';
+import { onlinePriceError, depositError } from '../lib/commission.js';
 import { normalizeLive, parseLiveStart, liveConflict, applyLiveOps, finishData } from '../lib/live.js';
 import { mutateLive } from '../lib/liveStore.js';
 import { settlementBlockError } from '../lib/settlements.js';
@@ -274,16 +274,16 @@ async function onlineSetupError(sql, groupId, signup, cur = {}) {
            EXISTS (SELECT 1 FROM subscriptions s WHERE s.user_id = g.user_id AND s.status = 'active'
                      AND s.plan = ANY(${ORGANIZER_PLANS})) AS org
     FROM groups g JOIN users u ON u.id = g.user_id WHERE g.id = ${groupId}`;
-  if (!g?.mp) return 'El dueño de la categoría tiene que vincular su Mercado Pago (Torneos › Organizar) para cobrar online';
+  if (!g?.mp) return 'El dueño de la categoría tiene que vincular su Mercado Pago (Torneos › Cobros) para cobrar online';
   if (signup.signup_online === true && !cur.signup_online) {
     const blocked = await settlementBlockError(sql, g.user_id);
     if (blocked) return blocked;
   }
   const price = pick('signup_price') ?? g.signup_price;
   const unit = pick('signup_price_unit') ?? g.signup_price_unit ?? 'player';
-  return onlinePriceError({
-    price: price == null ? null : Number(price), unit, payer: pick('signup_fee_payer') ?? 'player', organizerPlan: g.org,
-  });
+  const data = { price: price == null ? null : Number(price), unit, payer: pick('signup_fee_payer') ?? 'player', organizerPlan: g.org };
+  return onlinePriceError(data)
+    ?? depositError({ ...data, deposit: { type: pick('signup_deposit_type'), value: pick('signup_deposit_value') } });
 }
 
 // POST /api/tournaments
@@ -494,9 +494,10 @@ router.post('/', requireAuth, requireGroupManage, async (req, res, next) => {
             signup_open, signup_price, signup_price_unit, signup_contacts, level,
             signup_capacity, signup_capacity_unit, signup_closes_at,
             liga_mode, allow_rematch, winner_format, playoff_size, rules, points_win, points_loss, copa_config,
-            signup_online, signup_fee_payer, signup_payment_note)
+            signup_online, signup_fee_payer, signup_payment_note,
+            signup_deposit_type, signup_deposit_value, signup_deposit_refundable, signup_pay_later)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb, $15, $16, $17, $18,
-                 $19, $20, $21, $22, $23, $24, $25, $26::jsonb, $27, $28, $29) RETURNING *`,
+                 $19, $20, $21, $22, $23, $24, $25, $26::jsonb, $27, $28, $29, $30, $31, $32, $33) RETURNING *`,
         [tId, groupId, name.trim(), mode, format, number_of_courts ?? 1,
          club_id ?? null, event_date || null, event_time || null, pending_club_request_id ?? null,
          signup.signup_open ?? null, signup.signup_price ?? null, signup.signup_price_unit ?? null,
@@ -507,7 +508,9 @@ router.post('/', requireAuth, requireGroupManage, async (req, res, next) => {
          liga.winner_format ?? 'tabla', liga.playoff_size ?? null, signup.rules ?? null,
          liga.points_win ?? 3, liga.points_loss ?? 0,
          copaConfig ? JSON.stringify(copaConfig) : null,
-         signup.signup_online ?? false, signup.signup_fee_payer ?? 'player', signup.signup_payment_note ?? null]
+         signup.signup_online ?? false, signup.signup_fee_payer ?? 'player', signup.signup_payment_note ?? null,
+         signup.signup_deposit_type ?? null, signup.signup_deposit_value ?? null,
+         signup.signup_deposit_refundable ?? true, signup.signup_pay_later ?? false]
       );
 
       let prizeRows = [];
@@ -645,9 +648,9 @@ router.patch('/:id', requireAuth, requireTournamentManage, async (req, res, next
       if (!club) return res.status(404).json({ error: 'Club no encontrado' });
     }
 
-    if (['signup_online', 'signup_price', 'signup_price_unit', 'signup_fee_payer'].some((k) => k in signup)) {
+    if (['signup_online', 'signup_price', 'signup_price_unit', 'signup_fee_payer', 'signup_deposit_type'].some((k) => k in signup)) {
       const [cur] = await sql`
-        SELECT group_id, signup_online, signup_price, signup_price_unit, signup_fee_payer FROM tournaments WHERE id = ${id}`;
+        SELECT group_id, signup_online, signup_price, signup_price_unit, signup_fee_payer, signup_deposit_type, signup_deposit_value FROM tournaments WHERE id = ${id}`;
       const onlineError = cur && await onlineSetupError(sql, cur.group_id, signup, cur);
       if (onlineError) return res.status(400).json({ error: onlineError, code: 'online_setup' });
     }
@@ -726,7 +729,11 @@ router.patch('/:id', requireAuth, requireTournamentManage, async (req, res, next
           rules                = CASE WHEN ${'rules'                in signup}::boolean THEN ${signup.rules                ?? null} ELSE rules END,
           signup_online       = COALESCE(${signup.signup_online ?? null}::boolean, signup_online),
           signup_fee_payer    = COALESCE(${signup.signup_fee_payer ?? null}, signup_fee_payer),
-          signup_payment_note = CASE WHEN ${'signup_payment_note' in signup}::boolean THEN ${signup.signup_payment_note ?? null} ELSE signup_payment_note END
+          signup_payment_note = CASE WHEN ${'signup_payment_note' in signup}::boolean THEN ${signup.signup_payment_note ?? null} ELSE signup_payment_note END,
+          signup_deposit_type  = CASE WHEN ${'signup_deposit_type' in signup}::boolean THEN ${signup.signup_deposit_type ?? null} ELSE signup_deposit_type END,
+          signup_deposit_value = CASE WHEN ${'signup_deposit_type' in signup}::boolean THEN ${signup.signup_deposit_value ?? null}::int ELSE signup_deposit_value END,
+          signup_deposit_refundable = COALESCE(${signup.signup_deposit_refundable ?? null}::boolean, signup_deposit_refundable),
+          signup_pay_later          = COALESCE(${signup.signup_pay_later ?? null}::boolean, signup_pay_later)
       WHERE id = ${id} RETURNING *
     `;
     if (!updated) return res.status(404).json({ error: 'Torneo no encontrado' });

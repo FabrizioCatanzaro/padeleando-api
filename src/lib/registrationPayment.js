@@ -7,12 +7,12 @@ import { uid } from '../uid.js';
 export const externalRef = (registrationId) => `reg:${registrationId}`;
 
 /** Cuerpo de la preferencia. Sin efectivo ni cajero: tienen que acreditarse en la reserva de 30 min. */
-export function preferenceBody({ registrationId, groupId, tournamentId, tournamentName, total, kind, expiresAt, apiUrl, frontendUrl }) {
+export function preferenceBody({ registrationId, groupId, tournamentId, tournamentName, total, kind, deposit = false, expiresAt, apiUrl, frontendUrl }) {
   const back = `${frontendUrl}/cat/${groupId}/torneo/${tournamentId}`;
   return {
     items: [{
       id: registrationId,
-      title: `Inscripción ${kind === 'pair' ? 'de pareja' : 'individual'} · ${tournamentName}`.slice(0, 250),
+      title: `${deposit ? 'Seña de inscripción' : 'Inscripción'} ${kind === 'pair' ? 'de pareja' : 'individual'} · ${tournamentName}`.slice(0, 250),
       quantity: 1,
       unit_price: total,
       currency_id: 'ARS',
@@ -42,8 +42,38 @@ export async function createCheckout(sql, ownerId, data) {
   return { preference_id: pref.id, init_point: pref.init_point };
 }
 
+/** ¿El link guardado es de la cuenta vinculada hoy? El id de la preferencia empieza con la cuenta que cobra. */
+export const linkVigente = ({ mp_preference_id: pref, mp_init_point: link }, mpUserId) =>
+  !!link && !!mpUserId && String(pref ?? '').split('-')[0] === String(mpUserId);
+
+/** Si el dueño cambió de cuenta, el pago de un link viejo sólo lo ve la aplicación de la plataforma. */
 export async function fetchPayment(sql, ownerId, paymentId) {
-  return new Payment(await ownerConfig(sql, ownerId)).get({ id: paymentId });
+  try {
+    return await new Payment(await ownerConfig(sql, ownerId)).get({ id: paymentId });
+  } catch {
+    return new Payment(new MercadoPagoConfig({ accessToken: process.env.MP_ACCESS_TOKEN })).get({ id: paymentId });
+  }
+}
+
+/** Antes de cambiar o desvincular la cuenta: vence y borra los links sin pagar que cobran en la vieja. */
+export async function releasePendingLinks(sql, ownerId) {
+  const rows = await sql`
+    SELECT r.id, r.mp_preference_id, u.mp_access_token
+    FROM tournament_registrations r
+    JOIN tournaments t ON t.id = r.tournament_id
+    JOIN groups g ON g.id = t.group_id
+    JOIN users u ON u.id = g.user_id
+    WHERE g.user_id = ${ownerId} AND r.status = 'awaiting_payment' AND r.mp_preference_id IS NOT NULL`;
+  if (!rows.length) return;
+  const results = await Promise.allSettled(rows.filter((r) => r.mp_access_token).map((r) =>
+    new Preference(new MercadoPagoConfig({ accessToken: r.mp_access_token, options: { timeout: 5000 } })).update({
+      id: r.mp_preference_id,
+      updatePreferenceRequest: { expires: true, expiration_date_to: new Date().toISOString() },
+    })));
+  for (const r of results) if (r.status === 'rejected') console.error('No se pudo vencer un link de pago:', r.reason?.message ?? r.reason);
+  await sql`
+    UPDATE tournament_registrations SET mp_preference_id = NULL, mp_init_point = NULL
+    WHERE id = ANY(${rows.map((r) => r.id)}::text[]) AND status = 'awaiting_payment'`;
 }
 
 /**

@@ -387,6 +387,7 @@ CREATE TABLE IF NOT EXISTS group_favorites (
 -- booking_cancelled (2026-09-13): el jugador cancela su propia reserva
 -- (PATCH /api/bookings/mine/:groupId) y se le avisa al dueño/admins -- es la
 -- dirección inversa de booking_decided (que va del dueño hacia el jugador).
+-- Única lista de tipos: con dos, la vieja rechaza filas ya guardadas y corta el deploy.
 ALTER TABLE IF EXISTS notifications DROP CONSTRAINT IF EXISTS notifications_type_check;
 ALTER TABLE IF EXISTS notifications ADD CONSTRAINT notifications_type_check
   CHECK (type IN ('follow','invitation','join_request','admin_message','club_request',
@@ -395,7 +396,7 @@ ALTER TABLE IF EXISTS notifications ADD CONSTRAINT notifications_type_check
                   'booking_cancelled','registration_received','registration_decided','registration_partner',
                   'friendly_added','friendly_joined','friendly_left','friendly_removed','friendly_full',
                   'friendly_updated','friendly_proposal','friendly_confirmed','friendly_cancelled','friendly_reminder',
-                  'registration_refund_failed','commission_due'));
+                  'registration_refund_failed','commission_due','club_tournament_signup','join_request_decided'));
 
 -- Broadcasts de admin: lista de destinatarios cuando target = 'user' (varios usuarios).
 -- La tabla vive en migration_admin_broadcasts.sql; el IF EXISTS evita fallar si aún no se creó.
@@ -965,6 +966,14 @@ ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS signup_payment_note TEXT;
 ALTER TABLE tournaments DROP CONSTRAINT IF EXISTS tournaments_signup_fee_payer_check;
 ALTER TABLE tournaments ADD  CONSTRAINT tournaments_signup_fee_payer_check
   CHECK (signup_fee_payer IN ('player', 'organizer'));
+-- Seña y pago en el club (2026-12-20). Sin tipo de seña, el cobro por la app es por el total.
+ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS signup_deposit_type       TEXT;
+ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS signup_deposit_value      INTEGER;
+ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS signup_deposit_refundable BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE tournaments ADD COLUMN IF NOT EXISTS signup_pay_later          BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE tournaments DROP CONSTRAINT IF EXISTS tournaments_signup_deposit_check;
+ALTER TABLE tournaments ADD  CONSTRAINT tournaments_signup_deposit_check
+  CHECK (signup_deposit_type IS NULL OR (signup_deposit_type IN ('amount', 'percent') AND signup_deposit_value > 0));
 
 -- awaiting_payment: inscripción creada que espera el pago (30 min); al acreditarse pasa a pending.
 ALTER TABLE tournament_registrations DROP CONSTRAINT IF EXISTS tournament_registrations_status_check;
@@ -980,6 +989,10 @@ ALTER TABLE tournament_registrations ADD COLUMN IF NOT EXISTS mp_payment_id     
 ALTER TABLE tournament_registrations ADD COLUMN IF NOT EXISTS payment_expires_at TIMESTAMPTZ;
 ALTER TABLE tournament_registrations ADD COLUMN IF NOT EXISTS refunded_at        TIMESTAMPTZ;
 ALTER TABLE tournament_registrations ADD COLUMN IF NOT EXISTS refund_error       TEXT;
+-- balance_amount: lo que falta pagar en el club después de la seña. pay_at_club: se anotó sin pagar, en lista de espera.
+ALTER TABLE tournament_registrations ADD COLUMN IF NOT EXISTS balance_amount     NUMERIC(12, 2);
+ALTER TABLE tournament_registrations ADD COLUMN IF NOT EXISTS deposit_refundable BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE tournament_registrations ADD COLUMN IF NOT EXISTS pay_at_club        BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE tournament_registrations DROP CONSTRAINT IF EXISTS tournament_registrations_payment_status_check;
 ALTER TABLE tournament_registrations ADD  CONSTRAINT tournament_registrations_payment_status_check
   CHECK (payment_status IS NULL OR payment_status IN ('pending', 'approved', 'refunded', 'refund_failed'));
@@ -1036,16 +1049,32 @@ CREATE TABLE IF NOT EXISTS club_follows (
   PRIMARY KEY (user_id, club_id)
 );
 CREATE INDEX IF NOT EXISTS idx_club_follows_club ON club_follows(club_id);
-ALTER TABLE IF EXISTS notifications DROP CONSTRAINT IF EXISTS notifications_type_check;
-ALTER TABLE IF EXISTS notifications ADD CONSTRAINT notifications_type_check
-  CHECK (type IN ('follow','invitation','join_request','admin_message','club_request',
-                  'collab_invite','ownership_transfer','ownership_received','premium_claim',
-                  'player_unlinked','new_tournament','club_claim','booking_decided','booking_requested',
-                  'booking_cancelled','registration_received','registration_decided','registration_partner',
-                  'friendly_added','friendly_joined','friendly_left','friendly_removed','friendly_full',
-                  'friendly_updated','friendly_proposal','friendly_confirmed','friendly_cancelled','friendly_reminder',
-                  'registration_refund_failed','commission_due','club_tournament_signup'));
 
 
 -- Vista del torneo: hora real de inicio, para numerar los partidos en el orden en que se jugaron.
 ALTER TABLE matches ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ;
+
+
+-- Día y hora programados de un partido jugado: la fila del fixture se borra al guardar el resultado.
+ALTER TABLE matches ADD COLUMN IF NOT EXISTS scheduled_date DATE;
+ALTER TABLE matches ADD COLUMN IF NOT EXISTS scheduled_at   TIME;
+
+
+-- Panel de admin: última actividad, envíos por segmento con su lectura y registro de acciones.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ;
+ALTER TABLE notifications ADD COLUMN IF NOT EXISTS broadcast_id TEXT;
+CREATE INDEX IF NOT EXISTS idx_notifications_broadcast ON notifications(broadcast_id) WHERE broadcast_id IS NOT NULL;
+ALTER TABLE IF EXISTS admin_broadcasts ADD COLUMN IF NOT EXISTS segment JSONB;
+ALTER TABLE IF EXISTS admin_broadcasts DROP CONSTRAINT IF EXISTS admin_broadcasts_target_check;
+ALTER TABLE IF EXISTS admin_broadcasts ADD CONSTRAINT admin_broadcasts_target_check
+  CHECK (target IN ('all', 'free', 'premium', 'user', 'plan', 'role'));
+CREATE TABLE IF NOT EXISTS admin_actions (
+  id             TEXT PRIMARY KEY,
+  admin_id       TEXT REFERENCES users(id) ON DELETE SET NULL,
+  target_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  action         TEXT NOT NULL,
+  detail         JSONB,
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_admin_actions_target ON admin_actions(target_user_id, created_at DESC);
+ALTER TABLE club_requests ADD COLUMN IF NOT EXISTS rejection_reason TEXT;

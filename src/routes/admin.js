@@ -11,6 +11,14 @@ import { mdToHtml, personalize } from '../lib/richText.js';
 import AdminBroadcastTemplate from '../emails/AdminBroadcast.jsx';
 import { color as mailColor } from '../emails/theme.js';
 import { PLANS } from '../lib/planCatalog.js';
+import { ANON_ID } from '../lib/deleteUser.js';
+import { normalizeLive } from '../lib/live.js';
+import { playedRowsQueries } from '../lib/profileQueries.js';
+import { sumPlayed } from '../lib/profileStats.js';
+import {
+  AR_TZ, USER_FILTERS, USER_SORTS, TOURNAMENT_STATUS, TOURNAMENT_SORTS, CLUB_FILTERS, SIGNUP_OPEN, BRACKET_PLAYED_PATH,
+  parseUserList, parseTournamentList, parseClubList, parsePage, parseSegment, segmentWhere, segmentDetail, recentFeed,
+} from '../lib/adminPanel.js';
 
 const resend    = new Resend(process.env.RESEND_API_KEY);
 const MAIL_FROM = process.env.MAIL_FROM || 'Padeleando <onboarding@resend.dev>';
@@ -20,178 +28,363 @@ const router = Router();
 // Todas las rutas de este router requieren ser admin
 router.use(requireAuth, requireAdmin);
 
-// ── GET /api/admin/stats ─────────────────────────────────────────────────────
-router.get('/stats', async (_req, res, next) => {
+
+const USERNAME_WAIT_DAYS = 90;
+
+function logAction(sql, adminId, targetId, action, detail = null) {
+  return sql`
+    INSERT INTO admin_actions (id, admin_id, target_user_id, action, detail)
+    VALUES (${uid()}, ${adminId}, ${targetId}, ${action}, ${detail ? JSON.stringify(detail) : null}::jsonb)
+  `;
+}
+
+const PLAYED_BRACKET_SQL = `(SELECT COUNT(*) FROM (VALUES (t.bracket), (t.bracket_plata)) b(j)
+  CROSS JOIN LATERAL jsonb_path_query(b.j, '${BRACKET_PLAYED_PATH}') n WHERE b.j IS NOT NULL)`;
+const TABLE_PLAYED = `m.score1 <> m.score2 AND NOT COALESCE(m.walkover, false)`;
+const LIVE_SQL = TOURNAMENT_STATUS.vivo;
+
+// ── GET /api/admin/overview ──────────────────────────────────────────────────
+// Todo el Resumen en una tanda: totales, bandeja, ahora, planes, cobros del mes y último movimiento.
+router.get('/overview', async (_req, res, next) => {
   try {
     const sql = getDb();
-    const [row] = await sql`
-      SELECT
-        (SELECT COUNT(*) FROM users)::int                                                                AS total_users,
-        (SELECT COUNT(*) FROM users WHERE email_verified_at IS NOT NULL)::int                            AS verified_users,
-        (SELECT COUNT(*) FROM users WHERE created_at > NOW() - INTERVAL '7 days')::int                   AS new_users_7d,
-        (SELECT COUNT(*) FROM users WHERE created_at > NOW() - INTERVAL '30 days')::int                  AS new_users_30d,
-        (SELECT COUNT(*) FROM groups)::int                                                               AS total_groups,
-        (SELECT COUNT(*) FROM groups WHERE created_at > NOW() - INTERVAL '30 days')::int                 AS groups_30d,
-        (SELECT COUNT(*) FROM tournaments)::int                                                          AS total_tournaments,
-        (SELECT COUNT(*) FROM tournaments WHERE status = 'active')::int                                  AS active_tournaments,
-        (SELECT COUNT(*) FROM tournaments WHERE created_at > NOW() - INTERVAL '7 days')::int             AS tournaments_7d,
-        (SELECT COUNT(*) FROM tournaments WHERE created_at > NOW() - INTERVAL '30 days')::int            AS tournaments_30d,
-        (SELECT COUNT(*) FROM matches)::int                                                              AS total_matches,
-        (SELECT COUNT(*) FROM matches WHERE created_at > NOW() - INTERVAL '7 days')::int                 AS matches_7d,
-        (SELECT COUNT(*) FROM matches WHERE created_at > NOW() - INTERVAL '30 days')::int                AS matches_30d,
-        (SELECT COUNT(*) FROM players)::int                                                              AS total_players,
-        (SELECT COUNT(*) FROM subscriptions
-           WHERE plan <> 'free' AND status = 'active'
-             AND (ends_at IS NULL OR ends_at > NOW()))::int                                              AS premium_users,
-        (SELECT COUNT(*) FROM tournament_photos)::int                                                    AS total_photos,
-        (SELECT COUNT(*) FROM clubs)::int                                                                AS total_clubs,
-        (SELECT COUNT(*) FROM club_requests WHERE status = 'pending')::int                               AS pending_club_requests,
-        (SELECT COUNT(*) FROM club_claims WHERE status = 'pending')::int                                 AS pending_club_claims
-    `;
-    res.json(row);
-  } catch (err) { next(err); }
-});
+    const [[totals], [inbox], live, [payments], [recent]] = await Promise.all([
+      sql.query(`
+        SELECT
+          (SELECT COUNT(*) FROM users WHERE id <> $1)::int AS users,
+          (SELECT COUNT(*) FROM users WHERE id <> $1 AND created_at > NOW() - INTERVAL '30 days')::int AS users_30d,
+          (SELECT COUNT(*) FROM users WHERE id <> $1 AND email_verified_at IS NULL)::int AS unverified,
+          (SELECT COUNT(*) FROM tournaments)::int AS tournaments,
+          (SELECT COALESCE(json_object_agg(format, n), '{}') FROM (SELECT format, COUNT(*)::int AS n FROM tournaments GROUP BY format) x) AS by_format,
+          (SELECT COUNT(*) FROM tournaments t WHERE ${TOURNAMENT_STATUS.en_curso})::int AS in_progress,
+          (SELECT COUNT(*) FROM tournaments t JOIN groups g ON g.id = t.group_id WHERE ${SIGNUP_OPEN})::int AS signup_open,
+          (SELECT COUNT(*) FROM matches m WHERE ${TABLE_PLAYED})::int AS matches_table,
+          (SELECT COALESCE(SUM(${PLAYED_BRACKET_SQL}), 0) FROM tournaments t WHERE t.bracket IS NOT NULL)::int AS matches_bracket,
+          (SELECT COUNT(*) FROM friendly_matches WHERE status = 'confirmado')::int AS matches_friendly,
+          (SELECT COUNT(*) FROM friendly_matches f
+            WHERE f.status = 'programado' AND f.visibility = 'publico'
+              AND f.date + f.start_time > (NOW() AT TIME ZONE '${AR_TZ}')
+              AND (SELECT COUNT(*) FROM friendly_match_players p
+                   WHERE p.match_id = f.id AND (p.user_id IS NOT NULL OR p.guest_name IS NOT NULL)) < 4)::int AS open_friendlies,
+          (SELECT COUNT(*) FROM clubs)::int AS clubs,
+          (SELECT COUNT(*) FROM clubs WHERE owner_id IS NOT NULL)::int AS clubs_owned,
+          (SELECT COALESCE(json_object_agg(plan, n), '{}') FROM (
+             SELECT CASE WHEN plan = 'premium' THEN 'combo' ELSE plan END AS plan, COUNT(DISTINCT user_id)::int AS n
+             FROM subscriptions
+             WHERE status = 'active' AND plan <> 'free' AND (ends_at IS NULL OR ends_at > NOW())
+             GROUP BY 1) x) AS plans,
+          (SELECT COUNT(*) FROM subscriptions
+            WHERE status = 'active' AND plan <> 'free' AND billing_period = 'trial'
+              AND ends_at BETWEEN NOW() AND NOW() + INTERVAL '7 days')::int AS plans_expiring
+      `, [ANON_ID]),
+      sql`
+        SELECT
+          (SELECT json_build_object('count', COUNT(*)::int, 'edits', COUNT(*) FILTER (WHERE club_id IS NOT NULL)::int, 'oldest', MIN(created_at))
+           FROM club_requests WHERE status = 'pending') AS requests,
+          (SELECT json_build_object('count', COUNT(*)::int, 'oldest', MIN(k.created_at), 'club', MIN(c.name))
+           FROM club_claims k JOIN clubs c ON c.id = k.club_id WHERE k.status = 'pending') AS claims,
+          (SELECT COALESCE(json_agg(x ORDER BY x.count DESC), '[]') FROM (
+             SELECT t.id, t.name, t.group_id, COUNT(*)::int AS count
+             FROM tournament_registrations r JOIN tournaments t ON t.id = r.tournament_id
+             WHERE r.payment_status = 'refund_failed'
+             GROUP BY t.id, t.name, t.group_id) x) AS refunds_failed,
+          (SELECT COALESCE(json_agg(x ORDER BY x.due_at), '[]') FROM (
+             SELECT s.id, s.due_at, (s.amount - s.credit_applied) AS due, u.username, t.name AS tournament_name
+             FROM commission_settlements s
+             JOIN users u ON u.id = s.owner_id
+             JOIN tournaments t ON t.id = s.tournament_id
+             WHERE s.status = 'pending' AND s.due_at <= NOW() AND s.amount > s.credit_applied) x) AS overdue
+      `,
+      sql.query(`
+        SELECT t.id, t.name, t.group_id, t.live_match, t.number_of_courts, t.club_id, c.courts AS club_courts, u.username AS owner_username,
+               (SELECT COALESCE(json_agg(json_build_object('id', cc.id, 'name', cc.name) ORDER BY cc.sort_order, cc.created_at), '[]'::json)
+                FROM club_courts cc WHERE cc.club_id = t.club_id AND cc.active) AS club_court_list
+        FROM tournaments t JOIN groups g ON g.id = t.group_id LEFT JOIN users u ON u.id = g.user_id LEFT JOIN clubs c ON c.id = t.club_id
+        WHERE ${LIVE_SQL}
+      `),
+      sql.query(`
+        WITH mes AS (SELECT (date_trunc('month', NOW() AT TIME ZONE '${AR_TZ}') AT TIME ZONE '${AR_TZ}') AS desde)
+        SELECT
+          to_char(NOW() AT TIME ZONE '${AR_TZ}', 'YYYY-MM') AS month,
+          (SELECT COALESCE(SUM(r.total_amount), 0) FROM tournament_registrations r, mes
+            WHERE r.payment_status = 'approved' AND r.created_at >= mes.desde)::float AS collected,
+          (SELECT COALESCE(SUM(r.fee_amount), 0) FROM tournament_registrations r, mes
+            WHERE r.payment_status = 'approved' AND r.created_at >= mes.desde)::float AS fees,
+          (SELECT COALESCE(SUM(s.amount - s.credit_applied), 0) FROM commission_settlements s, mes
+            WHERE s.status = 'paid' AND s.paid_at >= mes.desde)::float AS settled,
+          (SELECT COALESCE(SUM(s.amount - s.credit_applied), 0) FROM commission_settlements s
+            WHERE s.status = 'pending')::float AS due,
+          (SELECT COUNT(DISTINCT s.owner_id) FROM commission_settlements s
+            WHERE s.status = 'pending' AND s.due_at <= NOW() AND s.amount > s.credit_applied)::int AS overdue_owners
+      `),
+      sql`
+        SELECT
+          (SELECT COALESCE(json_agg(x), '[]') FROM (
+             SELECT id, name, username, created_at FROM users WHERE id <> ${ANON_ID}
+             ORDER BY created_at DESC LIMIT 6) x) AS users,
+          (SELECT COALESCE(json_agg(x), '[]') FROM (
+             SELECT t.id, t.name, t.group_id, t.created_at, u.username AS owner_username
+             FROM tournaments t JOIN groups g ON g.id = t.group_id LEFT JOIN users u ON u.id = g.user_id
+             ORDER BY t.created_at DESC LIMIT 6) x) AS tournaments,
+          (SELECT COALESCE(json_agg(x), '[]') FROM (
+             SELECT r.id, r.name, r.club_id, r.created_at, u.username
+             FROM club_requests r LEFT JOIN users u ON u.id = r.requested_by
+             ORDER BY r.created_at DESC LIMIT 6) x) AS requests,
+          (SELECT COALESCE(json_agg(x), '[]') FROM (
+             SELECT k.id, c.name AS club_name, k.created_at, u.username
+             FROM club_claims k JOIN clubs c ON c.id = k.club_id LEFT JOIN users u ON u.id = k.requested_by
+             ORDER BY k.created_at DESC LIMIT 6) x) AS claims
+      `,
+    ]);
 
-// ── GET /api/admin/users ─────────────────────────────────────────────────────
-// Lista paginada de usuarios con buscador por email/username/name.
-// Query params: q (string), page (1-indexed, default 1), limit (default 25, max 100)
-router.get('/users', async (req, res, next) => {
-  try {
-    const sql    = getDb();
-    const q      = (req.query.q ?? '').trim();
-    const page   = Math.max(1, parseInt(req.query.page ?? '1', 10) || 1);
-    const limit  = Math.min(100, Math.max(1, parseInt(req.query.limit ?? '25', 10) || 25));
-    const offset = (page - 1) * limit;
-    const pat    = q ? `%${q}%` : null;
-
-    const users = await sql`
-      SELECT
-        u.id, u.email, u.name, u.username, u.avatar_url, u.role,
-        u.email_verified_at, u.created_at, u.gender, u.username_changed_at,
-        sub.plan           AS plan,
-        sub.billing_period AS billing_period,
-        sub.ends_at        AS plan_ends_at,
-        (SELECT COUNT(*)::int FROM groups g WHERE g.user_id = u.id)                                     AS groups_count,
-        (SELECT COUNT(*)::int FROM tournaments t
-           INNER JOIN groups g ON g.id = t.group_id
-           WHERE g.user_id = u.id)                                                                      AS tournaments_count
-      FROM users u
-      LEFT JOIN LATERAL (
-        SELECT plan, billing_period, ends_at FROM subscriptions
-        WHERE user_id = u.id AND status = 'active' AND (ends_at IS NULL OR ends_at > NOW())
-        ORDER BY created_at DESC LIMIT 1
-      ) sub ON TRUE
-      WHERE ${pat}::text IS NULL
-         OR u.email    ILIKE ${pat}
-         OR u.username ILIKE ${pat}
-         OR u.name     ILIKE ${pat}
-      ORDER BY u.created_at DESC
-      LIMIT ${limit} OFFSET ${offset}
-    `;
-
-    const [{ total }] = await sql`
-      SELECT COUNT(*)::int AS total FROM users u
-      WHERE ${pat}::text IS NULL
-         OR u.email    ILIKE ${pat}
-         OR u.username ILIKE ${pat}
-         OR u.name     ILIKE ${pat}
-    `;
-
-    res.json({ users, total, page, limit });
+    const pending = inbox.requests.count + inbox.claims.count + inbox.refunds_failed.length + inbox.overdue.length;
+    res.json({
+      totals: {
+        users: totals.users, users_30d: totals.users_30d, unverified: totals.unverified,
+        tournaments: totals.tournaments, by_format: totals.by_format,
+        matches: totals.matches_table + totals.matches_bracket + totals.matches_friendly,
+        matches_bracket: totals.matches_bracket, matches_friendly: totals.matches_friendly,
+        clubs: totals.clubs, clubs_owned: totals.clubs_owned,
+      },
+      inbox: { ...inbox, pending },
+      now: {
+        in_progress: totals.in_progress, signup_open: totals.signup_open, open_friendlies: totals.open_friendlies,
+        live: live.map((t) => ({
+          tournament_id: t.id, group_id: t.group_id, name: t.name, owner_username: t.owner_username,
+          courts: { club_id: t.club_id, club_courts: t.club_courts, number_of_courts: t.number_of_courts, club_court_list: t.club_court_list },
+          entries: normalizeLive(t.live_match),
+        })),
+      },
+      plans: { ...totals.plans, expiring: totals.plans_expiring },
+      payments,
+      recent: recentFeed(recent),
+    });
   } catch (err) { next(err); }
 });
 
 // ── GET /api/admin/timeseries ────────────────────────────────────────────────
-// Serie diaria de registros, torneos y partidos creados en los últimos N días.
-// Query params: days (default 30, máx 180)
+// Altas, torneos creados y partidos jugados por día de Argentina. days: 1 a 180.
 router.get('/timeseries', async (req, res, next) => {
   try {
     const sql  = getDb();
     const days = Math.min(180, Math.max(1, parseInt(req.query.days ?? '30', 10) || 30));
-
-    const rows = await sql`
-      SELECT
-        s.day::date AS date,
-        (SELECT COUNT(*)::int FROM users       WHERE created_at::date = s.day) AS users,
-        (SELECT COUNT(*)::int FROM tournaments WHERE created_at::date = s.day) AS tournaments,
-        (SELECT COUNT(*)::int FROM matches     WHERE created_at::date = s.day) AS matches
-      FROM generate_series(
-        (NOW() AT TIME ZONE 'UTC')::date - ((${days} - 1) || ' days')::interval,
-        (NOW() AT TIME ZONE 'UTC')::date,
-        '1 day'
-      ) AS s(day)
-      ORDER BY s.day
-    `;
-
-    res.json({ days, points: rows });
+    const points = await sql.query(`
+      WITH hoy AS (SELECT (NOW() AT TIME ZONE '${AR_TZ}')::date AS d),
+      dias AS (SELECT generate_series(hoy.d - ($1::int - 1), hoy.d, INTERVAL '1 day')::date AS day FROM hoy),
+      desde AS (SELECT MIN(day) AS d FROM dias),
+      u AS (SELECT (created_at AT TIME ZONE '${AR_TZ}')::date AS day, COUNT(*) AS n FROM users, desde
+            WHERE id <> $2 AND (created_at AT TIME ZONE '${AR_TZ}')::date >= desde.d GROUP BY 1),
+      t AS (SELECT (created_at AT TIME ZONE '${AR_TZ}')::date AS day, COUNT(*) AS n FROM tournaments, desde
+            WHERE (created_at AT TIME ZONE '${AR_TZ}')::date >= desde.d GROUP BY 1),
+      jugados AS (
+        SELECT COALESCE(m.played_at, (m.created_at AT TIME ZONE '${AR_TZ}')::date) AS day
+        FROM matches m WHERE ${TABLE_PLAYED}
+        UNION ALL
+        SELECT date FROM friendly_matches WHERE status = 'confirmado'
+        UNION ALL
+        SELECT COALESCE(((n->>'started_at')::timestamptz AT TIME ZONE '${AR_TZ}')::date, t.event_date, (t.created_at AT TIME ZONE '${AR_TZ}')::date)
+        FROM tournaments t
+        CROSS JOIN LATERAL (VALUES (t.bracket), (t.bracket_plata)) b(j)
+        CROSS JOIN LATERAL jsonb_path_query(b.j, '${BRACKET_PLAYED_PATH}') n
+        WHERE t.bracket IS NOT NULL AND b.j IS NOT NULL
+      ),
+      m AS (SELECT day, COUNT(*) AS n FROM jugados, desde WHERE day >= desde.d GROUP BY day)
+      SELECT dias.day AS date, COALESCE(u.n, 0)::int AS users, COALESCE(t.n, 0)::int AS tournaments, COALESCE(m.n, 0)::int AS matches
+      FROM dias LEFT JOIN u USING (day) LEFT JOIN t USING (day) LEFT JOIN m USING (day)
+      ORDER BY dias.day
+    `, [days, ANON_ID]);
+    res.json({ days, points });
   } catch (err) { next(err); }
 });
 
+const USER_BASE = `
+  SELECT
+    u.id, u.email, u.name, u.username, u.avatar_url, u.role, u.gender,
+    u.email_verified_at, u.created_at, u.last_seen_at,
+    sub.plan, sub.billing_period, sub.ends_at AS plan_ends_at,
+    (SELECT COUNT(*)::int FROM groups g WHERE g.user_id = u.id) AS groups_count,
+    (SELECT COUNT(*)::int FROM tournaments t JOIN groups g ON g.id = t.group_id WHERE g.user_id = u.id) AS tournaments_count,
+    (SELECT COUNT(DISTINCT t.group_id)::int FROM players p
+       JOIN tournament_players tp ON tp.player_id = p.id
+       JOIN tournaments t ON t.id = tp.tournament_id
+     WHERE p.user_id = u.id) AS playing_groups,
+    (SELECT COUNT(*)::int FROM friendly_match_players fp WHERE fp.user_id = u.id) AS friendlies_count,
+    (SELECT COUNT(*)::int FROM clubs c WHERE c.owner_id = u.id) AS clubs_count
+  FROM users u
+  LEFT JOIN LATERAL (
+    SELECT plan, billing_period, ends_at FROM subscriptions
+    WHERE user_id = u.id AND status = 'active' AND (ends_at IS NULL OR ends_at > NOW())
+    ORDER BY created_at DESC LIMIT 1
+  ) sub ON TRUE
+  WHERE u.id <> $1
+    AND ($2::text IS NULL OR u.email ILIKE $2 OR u.username ILIKE $2 OR u.name ILIKE $2)`;
+
+const likePattern = (q) => (q ? `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%` : null);
+
+// ── GET /api/admin/users ─────────────────────────────────────────────────────
+// q, filter (todos|plan|organizan|clubes|sin_verificar|admins), sort (recientes|actividad|torneos), page, limit.
+router.get('/users', async (req, res, next) => {
+  try {
+    const sql = getDb();
+    const opts = parseUserList(req.query);
+    const params = [ANON_ID, likePattern(opts.q)];
+    const counts = Object.entries(USER_FILTERS)
+      .map(([k, where]) => `COUNT(*) FILTER (WHERE ${where})::int AS ${k}`).join(', ');
+    const [users, [totals]] = await Promise.all([
+      sql.query(`WITH b AS (${USER_BASE}) SELECT * FROM b WHERE ${USER_FILTERS[opts.filter]}
+                 ORDER BY ${USER_SORTS[opts.sort]} LIMIT $3 OFFSET $4`, [...params, opts.limit, opts.offset]),
+      sql.query(`WITH b AS (${USER_BASE}) SELECT ${counts} FROM b`, params),
+    ]);
+    res.json({ users, total: totals[opts.filter], counts: totals, page: opts.page, limit: opts.limit });
+  } catch (err) { next(err); }
+});
+
+// ── GET /api/admin/users/:id ─────────────────────────────────────────────────
+// Ficha: datos de la cuenta, plan, números, clubes y las últimas acciones de admin sobre ella.
+router.get('/users/:id', async (req, res, next) => {
+  try {
+    const sql = getDb();
+    const { id } = req.params;
+    if (id === ANON_ID) return res.status(404).json({ error: 'Usuario no encontrado' });
+    const [[user], [base], bracketRows, [friendly], actions] = await Promise.all([
+      sql`
+        SELECT
+          u.id, u.email, u.name, u.username, u.avatar_url, u.role, u.gender, u.email_verified_at,
+          u.created_at, u.last_seen_at, u.google_email, u.username_changed_at,
+          (SELECT row_to_json(s) FROM (
+             SELECT plan, billing_period, status, starts_at, ends_at, mp_preapproval_id IS NOT NULL AS mercado_pago
+             FROM subscriptions
+             WHERE user_id = u.id AND status = 'active' AND (ends_at IS NULL OR ends_at > NOW())
+             ORDER BY created_at DESC LIMIT 1) s) AS subscription,
+          (SELECT COUNT(*)::int FROM groups g WHERE g.user_id = u.id) AS groups_count,
+          (SELECT COUNT(*)::int FROM tournaments t JOIN groups g ON g.id = t.group_id WHERE g.user_id = u.id) AS tournaments_count,
+          (SELECT COUNT(DISTINCT t.group_id)::int FROM players p
+             JOIN tournament_players tp ON tp.player_id = p.id
+             JOIN tournaments t ON t.id = tp.tournament_id
+           WHERE p.user_id = u.id) AS playing_groups,
+          (SELECT COALESCE(json_agg(json_build_object('id', c.id, 'name', c.name) ORDER BY c.name), '[]')
+           FROM clubs c WHERE c.owner_id = u.id) AS clubs
+        FROM users u WHERE u.id = ${id}
+      `,
+      ...playedRowsQueries(sql, id),
+      sql`
+        SELECT a.action, a.detail, a.created_at, adm.username AS admin_username
+        FROM admin_actions a LEFT JOIN users adm ON adm.id = a.admin_id
+        WHERE a.target_user_id = ${id}
+        ORDER BY a.created_at DESC LIMIT 10
+      `,
+    ]);
+    if (!user) return res.status(404).json({ error: 'Usuario no encontrado' });
+    const changedAt = user.username_changed_at ? new Date(user.username_changed_at) : null;
+    const nextChange = changedAt ? new Date(changedAt.getTime() + USERNAME_WAIT_DAYS * 86400000) : null;
+    res.json({
+      ...user,
+      username_change_at: nextChange && nextChange > new Date() ? nextChange : null,
+      matches: sumPlayed(id, base, bracketRows, friendly).partidos,
+      actions,
+    });
+  } catch (err) { next(err); }
+});
+
+const TOURNAMENT_FROM = `
+  FROM tournaments t
+  JOIN groups g ON g.id = t.group_id
+  LEFT JOIN users u ON u.id = g.user_id
+  LEFT JOIN clubs c ON c.id = t.club_id
+  WHERE ($1::text IS NULL OR t.name ILIKE $1 OR g.name ILIKE $1 OR u.username ILIKE $1 OR c.name ILIKE $1)
+    AND ($2::text IS NULL OR t.format = $2)`;
+
 // ── GET /api/admin/tournaments ───────────────────────────────────────────────
-// Lista paginada de torneos con buscador y filtro por estado.
-// Query params: q (string), status ('all'|'active'|'finished'|'live'), page, limit
+// q, status (todos|vivo|en_curso|inscripcion|sin_arrancar|finalizados), format, sort (fecha|creado|partidos), page, limit.
 router.get('/tournaments', async (req, res, next) => {
   try {
-    const sql    = getDb();
-    const q      = (req.query.q ?? '').trim();
-    const status = req.query.status ?? 'all';
-    const page   = Math.max(1, parseInt(req.query.page ?? '1', 10) || 1);
-    const limit  = Math.min(100, Math.max(1, parseInt(req.query.limit ?? '25', 10) || 25));
-    const offset = (page - 1) * limit;
-    const pat    = q ? `%${q}%` : null;
+    const sql = getDb();
+    const opts = parseTournamentList(req.query);
+    const params = [likePattern(opts.q), opts.format];
+    const counts = Object.entries(TOURNAMENT_STATUS)
+      .map(([k, where]) => `COUNT(*) FILTER (WHERE ${where})::int AS ${k}`).join(', ');
+    const [tournaments, [totals]] = await Promise.all([
+      sql.query(`
+        SELECT * FROM (
+          SELECT
+            t.id, t.name, t.format, t.mode, t.status, t.created_at, t.event_date,
+            COALESCE(t.level, g.level) AS level,
+            t.copa_config->>'mode' AS copa_mode, (t.bracket_plata IS NOT NULL) AS has_plata,
+            ${LIVE_SQL} AS is_live,
+            ${SIGNUP_OPEN} AS signup_open,
+            g.id AS group_id, g.name AS group_name,
+            c.id AS club_id, c.name AS club_name,
+            u.id AS owner_id, u.username AS owner_username, u.name AS owner_name, u.avatar_url AS owner_avatar_url,
+            (SELECT COUNT(*)::int FROM matches m WHERE m.tournament_id = t.id AND ${TABLE_PLAYED})
+              + ${PLAYED_BRACKET_SQL}::int AS matches_played,
+            (SELECT COUNT(*)::int FROM matches m WHERE m.tournament_id = t.id)
+              + (SELECT COUNT(*)::int FROM scheduled_matches s WHERE s.tournament_id = t.id)
+              + (SELECT COUNT(*) FROM (VALUES (t.bracket), (t.bracket_plata)) b(j)
+                   CROSS JOIN LATERAL jsonb_path_query(b.j, 'lax $.keyvalue() ? (@.key like_regex "^(dieciseisavos|octavos|cuartos|semis|final|tercer)$").value[*] ? (@.id != null)') n
+                 WHERE b.j IS NOT NULL)::int AS matches_total,
+            (SELECT COUNT(*)::int FROM matches m WHERE m.tournament_id = t.id AND m.walkover) AS walkovers,
+            CASE WHEN t.mode = 'pairs' THEN (SELECT COUNT(*)::int FROM pairs p WHERE p.tournament_id = t.id)
+                 ELSE (SELECT COUNT(*)::int FROM tournament_players tp WHERE tp.tournament_id = t.id) END AS roster,
+            (SELECT COUNT(*)::int FROM tournament_registrations r
+              WHERE r.tournament_id = t.id AND r.status IN ('pending', 'approved')) AS registrations,
+            COALESCE(t.signup_capacity, g.signup_capacity) AS signup_capacity,
+            COALESCE(t.signup_capacity_unit, g.signup_capacity_unit) AS signup_capacity_unit,
+            COALESCE(t.signup_online, false) AS signup_online,
+            (SELECT COUNT(*)::int FROM tournament_registrations r
+              WHERE r.tournament_id = t.id AND r.payment_status = 'refund_failed') AS refunds_failed,
+            (SELECT CASE
+               WHEN s.status = 'paid' THEN 'paid'
+               WHEN s.status = 'pending' AND s.due_at <= NOW() AND s.amount > s.credit_applied THEN 'overdue'
+               ELSE s.status END
+             FROM commission_settlements s WHERE s.tournament_id = t.id) AS settlement
+          ${TOURNAMENT_FROM} AND ${TOURNAMENT_STATUS[opts.status]}
+        ) t
+        ORDER BY ${TOURNAMENT_SORTS[opts.sort]}
+        LIMIT $3 OFFSET $4
+      `, [...params, opts.limit, opts.offset]),
+      sql.query(`SELECT ${counts} ${TOURNAMENT_FROM}`, params),
+    ]);
+    res.json({ tournaments, total: totals[opts.status], counts: totals, page: opts.page, limit: opts.limit });
+  } catch (err) { next(err); }
+});
 
-    const tournaments = await sql`
-      SELECT
-        t.id, t.name, t.format, t.mode, t.status, t.created_at,
-        -- No alcanza con IS NOT NULL: live_match queda en un array vacío cuando
-        -- se cierra el último partido, y una jornada terminada conserva el
-        -- payload viejo.
-        (t.status <> 'finished'
-         AND jsonb_typeof(t.live_match) = 'array'
-         AND jsonb_array_length(t.live_match) > 0) AS has_live,
-        g.id        AS group_id,
-        g.name      AS group_name,
-        u.id        AS owner_id,
-        u.username  AS owner_username,
-        u.name      AS owner_name,
-        u.avatar_url AS owner_avatar_url,
-        (SELECT COUNT(*)::int FROM tournament_players tp WHERE tp.tournament_id = t.id) AS players_count,
-        (SELECT COUNT(*)::int FROM matches m            WHERE m.tournament_id = t.id) AS matches_count
-      FROM tournaments t
-      INNER JOIN groups g ON g.id = t.group_id
-      LEFT  JOIN users  u ON u.id = g.user_id
-      WHERE (${pat}::text IS NULL
-             OR t.name      ILIKE ${pat}
-             OR g.name      ILIKE ${pat}
-             OR u.username  ILIKE ${pat})
-        AND (${status} = 'all'
-             OR (${status} = 'live'     AND t.status <> 'finished'
-                                        AND jsonb_typeof(t.live_match) = 'array'
-                                        AND jsonb_array_length(t.live_match) > 0)
-             OR (${status} = 'active'   AND t.status = 'active')
-             OR (${status} = 'finished' AND t.status = 'finished'))
-      ORDER BY t.created_at DESC
-      LIMIT ${limit} OFFSET ${offset}
-    `;
+const CLUB_FROM = `
+  FROM clubs c
+  LEFT JOIN users u ON u.id = c.owner_id
+  WHERE ($1::text IS NULL OR c.name ILIKE $1 OR c.location_name ILIKE $1)`;
 
-    const [{ total }] = await sql`
-      SELECT COUNT(*)::int AS total
-      FROM tournaments t
-      INNER JOIN groups g ON g.id = t.group_id
-      LEFT  JOIN users  u ON u.id = g.user_id
-      WHERE (${pat}::text IS NULL
-             OR t.name      ILIKE ${pat}
-             OR g.name      ILIKE ${pat}
-             OR u.username  ILIKE ${pat})
-        AND (${status} = 'all'
-             OR (${status} = 'live'     AND t.status <> 'finished'
-                                        AND jsonb_typeof(t.live_match) = 'array'
-                                        AND jsonb_array_length(t.live_match) > 0)
-             OR (${status} = 'active'   AND t.status = 'active')
-             OR (${status} = 'finished' AND t.status = 'finished'))
-    `;
-
-    res.json({ tournaments, total, page, limit, status });
+// ── GET /api/admin/clubs ─────────────────────────────────────────────────────
+// q, filter (todos|con_dueno|sin_dueno|reservas|mercado_pago|sin_ubicacion), page, limit. Suma los pendientes de revisión.
+router.get('/clubs', async (req, res, next) => {
+  try {
+    const sql = getDb();
+    const opts = parseClubList(req.query);
+    const params = [likePattern(opts.q)];
+    const counts = Object.entries(CLUB_FILTERS)
+      .map(([k, where]) => `COUNT(*) FILTER (WHERE ${where})::int AS ${k}`).join(', ');
+    const [clubs, [totals], [pending]] = await Promise.all([
+      sql.query(`
+        SELECT
+          c.id, c.name, c.location_name, c.photo_url, (c.lat IS NOT NULL AND c.lon IS NOT NULL) AS has_location,
+          (c.mp_access_token IS NOT NULL) AS mercado_pago, c.courts,
+          u.id AS owner_id, u.username AS owner_username, u.name AS owner_name, u.avatar_url AS owner_avatar_url,
+          (SELECT COUNT(*)::int FROM club_courts cc WHERE cc.club_id = c.id AND cc.active) AS active_courts,
+          (SELECT COUNT(*)::int FROM tournaments t WHERE t.club_id = c.id) AS tournaments,
+          (SELECT COUNT(*)::int FROM club_follows f WHERE f.club_id = c.id) AS followers,
+          EXISTS (SELECT 1 FROM club_claims k WHERE k.club_id = c.id AND k.status = 'pending') AS claim_pending,
+          EXISTS (SELECT 1 FROM club_requests r WHERE r.club_id = c.id AND r.status = 'pending') AS edit_pending
+        ${CLUB_FROM} AND ${CLUB_FILTERS[opts.filter]}
+        ORDER BY c.name, c.id
+        LIMIT $2 OFFSET $3
+      `, [...params, opts.limit, opts.offset]),
+      sql.query(`SELECT ${counts} ${CLUB_FROM}`, params),
+      sql`
+        SELECT
+          (SELECT COUNT(*)::int FROM club_requests WHERE status = 'pending') AS requests,
+          (SELECT COUNT(*)::int FROM club_claims WHERE status = 'pending') AS claims
+      `,
+    ]);
+    res.json({ clubs, total: totals[opts.filter], counts: totals, pending, page: opts.page, limit: opts.limit });
   } catch (err) { next(err); }
 });
 
@@ -216,6 +409,7 @@ router.post('/users/:id/grant-premium', async (req, res, next) => {
         FROM subscriptions WHERE user_id = ${id} AND status = 'active'
         ORDER BY created_at DESC LIMIT 1
       `;
+      await logAction(sql, req.user.id, id, 'grant_plan', { plan: linked?.plan ?? null, mercado_pago: true });
       return res.status(201).json(linked);
     }
 
@@ -235,6 +429,7 @@ router.post('/users/:id/grant-premium', async (req, res, next) => {
       VALUES (${uid()}, ${id}, ${plan}, 'trial', 'active', ${ends_at})
       RETURNING id, plan, billing_period, status, starts_at, ends_at
     `;
+    await logAction(sql, req.user.id, id, 'grant_plan', { plan, days, ends_at });
 
     res.status(201).json(created);
   } catch (err) { next(err); }
@@ -251,7 +446,9 @@ router.post('/users/:id/revoke-premium', async (req, res, next) => {
       UPDATE subscriptions
       SET status = 'cancelled', ends_at = NOW()
       WHERE user_id = ${id} AND status = 'active' AND plan <> 'free'
+      RETURNING plan
     `;
+    if (result.length) await logAction(sql, req.user.id, id, 'revoke_plan', { plan: result[0].plan });
 
     res.json({ ok: true, cancelled: result.length ?? result.count ?? 0 });
   } catch (err) { next(err); }
@@ -263,8 +460,10 @@ router.patch('/users/:id/gender', async (req, res, next) => {
   try {
     const gender = req.body.gender || null;
     if (gender !== null && !GENDERS.includes(gender)) return res.status(400).json({ error: 'Género inválido' });
-    const [u] = await getDb()`UPDATE users SET gender = ${gender} WHERE id = ${req.params.id} RETURNING id, gender`;
+    const sql = getDb();
+    const [u] = await sql`UPDATE users SET gender = ${gender} WHERE id = ${req.params.id} RETURNING id, gender`;
     if (!u) return res.status(404).json({ error: 'Usuario no encontrado' });
+    await logAction(sql, req.user.id, u.id, 'set_gender', { gender });
     res.json(u);
   } catch (err) { next(err); }
 });
@@ -272,8 +471,10 @@ router.patch('/users/:id/gender', async (req, res, next) => {
 // ── POST /api/admin/users/:id/allow-username-change ─────────────────────────
 router.post('/users/:id/allow-username-change', async (req, res, next) => {
   try {
-    const [u] = await getDb()`UPDATE users SET username_changed_at = NULL WHERE id = ${req.params.id} RETURNING id`;
+    const sql = getDb();
+    const [u] = await sql`UPDATE users SET username_changed_at = NULL WHERE id = ${req.params.id} RETURNING id`;
     if (!u) return res.status(404).json({ error: 'Usuario no encontrado' });
+    await logAction(sql, req.user.id, u.id, 'allow_username');
     res.json({ ok: true });
   } catch (err) { next(err); }
 });
@@ -287,6 +488,10 @@ router.delete('/users/:id', async (req, res, next) => {
     if (id === req.user.id)
       return res.status(400).json({ error: 'No podés borrar tu propia cuenta desde acá' });
 
+    const sql = getDb();
+    const [target] = await sql`SELECT id, username, email FROM users WHERE id = ${id} AND id <> ${ANON_ID}`;
+    if (!target) return res.status(404).json({ error: 'Usuario no encontrado' });
+    await logAction(sql, req.user.id, id, 'delete_user', { username: target.username, email: target.email });
     const deleted = await deleteUserAccount(id);
     if (!deleted) return res.status(404).json({ error: 'Usuario no encontrado' });
 
@@ -294,140 +499,160 @@ router.delete('/users/:id', async (req, res, next) => {
   } catch (err) { next(err); }
 });
 
-// ── POST /api/admin/broadcast ────────────────────────────────────────────────
-// Envía una notificación de admin a un grupo de usuarios.
-// Body: { title, body, target: 'all'|'free'|'premium'|'user',
-//         target_user_ids?: string[] (o target_user_id legacy),
-//         channel: 'app'|'app_email' }
-// El body admite un subconjunto de Markdown (**negrita**, *itálica*, [texto](url)).
-router.post('/broadcast', async (req, res, next) => {
+
+// ── POST /api/admin/users/:id/extend-plan ────────────────────────────────────
+// Suma días a una cortesía activa. Body: { days } (1 a 365).
+router.post('/users/:id/extend-plan', async (req, res, next) => {
   try {
     const sql = getDb();
-    const { title, body, target, target_user_id, target_user_ids, channel } = req.body;
-
-    if (!title?.trim() || !body?.trim())
-      return res.status(400).json({ error: 'Título y cuerpo son requeridos' });
-    if (!['all', 'free', 'premium', 'user'].includes(target))
-      return res.status(400).json({ error: 'Target inválido' });
-    if (!['app', 'app_email'].includes(channel))
-      return res.status(400).json({ error: 'Canal inválido' });
-
-    // Aceptar el array nuevo (target_user_ids) o el id único legacy (target_user_id).
-    const targetIds = [...new Set(
-      (Array.isArray(target_user_ids) ? target_user_ids : [])
-        .concat(target_user_id ? [target_user_id] : [])
-        .filter(Boolean),
-    )];
-    if (target === 'user' && targetIds.length === 0)
-      return res.status(400).json({ error: 'Seleccioná al menos un usuario' });
-
-    let users;
-    if (target === 'all') {
-      users = await sql`SELECT id, email, name FROM users WHERE email_verified_at IS NOT NULL`;
-    } else if (target === 'free') {
-      users = await sql`
-        SELECT u.id, u.email, u.name FROM users u
-        WHERE u.email_verified_at IS NOT NULL
-          AND NOT EXISTS (
-            SELECT 1 FROM subscriptions s
-            WHERE s.user_id = u.id AND s.plan <> 'free' AND s.status = 'active'
-              AND (s.ends_at IS NULL OR s.ends_at > NOW())
-          )
-      `;
-    } else if (target === 'premium') {
-      users = await sql`
-        SELECT u.id, u.email, u.name FROM users u
-        WHERE u.email_verified_at IS NOT NULL
-          AND EXISTS (
-            SELECT 1 FROM subscriptions s
-            WHERE s.user_id = u.id AND s.plan <> 'free' AND s.status = 'active'
-              AND (s.ends_at IS NULL OR s.ends_at > NOW())
-          )
-      `;
-    } else {
-      users = await sql`SELECT id, email, name FROM users WHERE id = ANY(${targetIds})`;
-      if (!users.length) return res.status(404).json({ error: 'Usuario no encontrado' });
-    }
-
-    if (!users.length)
-      return res.status(400).json({ error: 'No hay usuarios destino para ese segmento' });
-
-    const t = title.trim();
-    const b = body.trim();
-
-    // Insertar notificaciones en app. El cuerpo se personaliza por usuario
-    // (reemplaza {nombre} por el nombre del destinatario).
-    for (const u of users) {
-      await sql`
-        INSERT INTO notifications (id, user_id, type, title, body)
-        VALUES (${uid()}, ${u.id}, 'admin_message', ${t}, ${personalize(b, u)})
-      `;
-    }
-
-    // Enviar emails si corresponde. El cuerpo se renderiza por usuario (para
-    // resolver {nombre}) desde el subconjunto de Markdown a HTML con estilos inline.
-    if (channel === 'app_email') {
-      const batchSize = 50;
-      for (let i = 0; i < users.length; i += batchSize) {
-        const batch = users.slice(i, i + batchSize);
-        await Promise.allSettled(batch.map(u =>
-          resend.emails.send({
-            from:    MAIL_FROM,
-            to:      u.email,
-            subject: t,
-            react:   createElement(AdminBroadcastTemplate, {
-              title:    t,
-              bodyHtml: mdToHtml(personalize(b, u), { linkColor: mailColor.brand }),
-            }),
-          })
-        ));
-      }
-    }
-
-    // Guardar en historial. target_user_id se conserva para el caso de 1 solo
-    // destinatario (compatibilidad con el join del historial); la lista completa
-    // va en target_user_ids.
-    const singleTargetId = target === 'user' && targetIds.length === 1 ? targetIds[0] : null;
-    const [broadcast] = await sql`
-      INSERT INTO admin_broadcasts
-        (id, admin_id, title, body, target, target_user_id, target_user_ids, channel, recipients)
-      VALUES (
-        ${uid()}, ${req.user.id}, ${t}, ${b}, ${target}, ${singleTargetId},
-        ${target === 'user' ? JSON.stringify(targetIds) : null}::jsonb,
-        ${channel}, ${users.length}
-      )
-      RETURNING *
+    const days = Math.max(1, Math.min(365, parseInt(req.body?.days ?? '30', 10) || 30));
+    const [sub] = await sql`
+      UPDATE subscriptions SET ends_at = GREATEST(ends_at, NOW()) + ${days} * INTERVAL '1 day'
+      WHERE user_id = ${req.params.id} AND status = 'active' AND plan <> 'free' AND billing_period = 'trial'
+      RETURNING id, plan, billing_period, status, starts_at, ends_at
     `;
+    if (!sub) return res.status(409).json({ error: 'No tiene una cortesía activa para extender' });
+    await logAction(sql, req.user.id, req.params.id, 'extend_plan', { plan: sub.plan, days, ends_at: sub.ends_at });
+    res.json(sub);
+  } catch (err) { next(err); }
+});
+
+// Los envíos viejos mandaban target free o premium y target_user_ids.
+function segmentFromBody(body = {}) {
+  if (body.target === 'free') return parseSegment({ target: 'plan', plans: ['free'] });
+  if (body.target === 'premium') return parseSegment({ target: 'plan', plans: PLANS });
+  if (body.target === 'user') {
+    const ids = [].concat(body.user_ids ?? body.target_user_ids ?? [], body.target_user_id ?? []);
+    return parseSegment({ target: 'user', user_ids: ids });
+  }
+  return parseSegment(body);
+}
+
+function recipientsQuery(sql, seg, columns) {
+  const { where, params } = segmentWhere(seg, ANON_ID);
+  return sql.query(`SELECT ${columns} FROM users u WHERE ${where}`, params);
+}
+
+async function sendEmails(users, title, body) {
+  const batchSize = 50;
+  for (let i = 0; i < users.length; i += batchSize) {
+    await Promise.allSettled(users.slice(i, i + batchSize).map((u) =>
+      resend.emails.send({
+        from:    MAIL_FROM,
+        to:      u.email,
+        subject: title,
+        react:   createElement(AdminBroadcastTemplate, {
+          title,
+          bodyHtml: mdToHtml(personalize(body, u), { linkColor: mailColor.brand }),
+        }),
+      })
+    ));
+  }
+}
+
+function parseMessage(body = {}) {
+  const title = String(body.title ?? '').trim();
+  const text = String(body.body ?? '').trim();
+  if (!title || !text) return { error: 'Título y cuerpo son requeridos' };
+  if (title.length > 120) return { error: 'El título admite hasta 120 caracteres' };
+  if (!['app', 'app_email'].includes(body.channel)) return { error: 'Canal inválido' };
+  return { title, text, channel: body.channel };
+}
+
+// ── POST /api/admin/broadcast/estimate ───────────────────────────────────────
+// Cuántas personas reciben el envío. Body: el mismo segmento que /broadcast.
+router.post('/broadcast/estimate', async (req, res, next) => {
+  try {
+    const seg = segmentFromBody(req.body);
+    if (seg.error) return res.status(400).json({ error: seg.error });
+    const [{ n }] = await recipientsQuery(getDb(), seg, 'COUNT(*)::int AS n');
+    res.json({ recipients: n });
+  } catch (err) { next(err); }
+});
+
+// ── POST /api/admin/broadcast/test ───────────────────────────────────────────
+// Manda el mensaje solo al admin que lo escribe; no queda en el historial.
+router.post('/broadcast/test', async (req, res, next) => {
+  try {
+    const msg = parseMessage(req.body);
+    if (msg.error) return res.status(400).json({ error: msg.error });
+    const sql = getDb();
+    const [me] = await sql`SELECT id, email, name FROM users WHERE id = ${req.user.id}`;
+    await sql`
+      INSERT INTO notifications (id, user_id, type, title, body)
+      VALUES (${uid()}, ${me.id}, 'admin_message', ${msg.title}, ${personalize(msg.text, me)})
+    `;
+    if (msg.channel === 'app_email') await sendEmails([me], msg.title, msg.text);
+    res.json({ ok: true });
+  } catch (err) { next(err); }
+});
+
+// ── POST /api/admin/broadcast ────────────────────────────────────────────────
+// Body: { title, body, channel: 'app'|'app_email', target: 'all'|'plan'|'role'|'user', plans?, roles?, user_ids? }.
+// El cuerpo admite **negrita**, *itálica* y [texto](url); {nombre} se cambia por el de cada persona.
+router.post('/broadcast', async (req, res, next) => {
+  try {
+    const msg = parseMessage(req.body);
+    if (msg.error) return res.status(400).json({ error: msg.error });
+    const seg = segmentFromBody(req.body);
+    if (seg.error) return res.status(400).json({ error: seg.error });
+
+    const sql = getDb();
+    const users = await recipientsQuery(sql, seg, 'u.id, u.email, u.name');
+    if (!users.length) return res.status(400).json({ error: 'No hay personas para ese envío' });
+
+    const broadcastId = uid();
+    const ids = seg.target === 'user' ? seg.ids : null;
+    const [broadcast] = await sql`
+      WITH b AS (
+        INSERT INTO admin_broadcasts
+          (id, admin_id, title, body, target, target_user_id, target_user_ids, segment, channel, recipients)
+        VALUES (
+          ${broadcastId}, ${req.user.id}, ${msg.title}, ${msg.text}, ${seg.target},
+          ${ids?.length === 1 ? ids[0] : null}, ${ids ? JSON.stringify(ids) : null}::jsonb,
+          ${segmentDetail(seg) ? JSON.stringify(segmentDetail(seg)) : null}::jsonb,
+          ${msg.channel}, ${users.length}
+        )
+        RETURNING *
+      ), n AS (
+        INSERT INTO notifications (id, user_id, type, title, body, broadcast_id)
+        SELECT x.id, x.user_id, 'admin_message', ${msg.title}, x.body, ${broadcastId}
+        FROM unnest(${users.map(() => uid())}::text[], ${users.map((u) => u.id)}::text[], ${users.map((u) => personalize(msg.text, u))}::text[])
+          AS x(id, user_id, body)
+      )
+      SELECT * FROM b
+    `;
+
+    if (msg.channel === 'app_email') await sendEmails(users, msg.title, msg.text);
 
     res.status(201).json({ ok: true, recipients: users.length, broadcast });
   } catch (err) { next(err); }
 });
 
 // ── GET /api/admin/broadcasts ────────────────────────────────────────────────
-// Historial de broadcasts enviados. Query params: page, limit
+// Historial. read es null en los envíos anteriores al registro de lectura.
 router.get('/broadcasts', async (req, res, next) => {
   try {
-    const sql    = getDb();
-    const page   = Math.max(1, parseInt(req.query.page ?? '1', 10) || 1);
-    const limit  = Math.min(50, Math.max(1, parseInt(req.query.limit ?? '20', 10) || 20));
-    const offset = (page - 1) * limit;
-
-    const broadcasts = await sql`
-      SELECT
-        b.*,
-        u.name     AS admin_name,
-        u.username AS admin_username,
-        tu.name     AS target_user_name,
-        tu.username AS target_user_username
-      FROM admin_broadcasts b
-      JOIN  users u  ON u.id  = b.admin_id
-      LEFT JOIN users tu ON tu.id = b.target_user_id
-      ORDER BY b.created_at DESC
-      LIMIT ${limit} OFFSET ${offset}
-    `;
-
-    const [{ total }] = await sql`SELECT COUNT(*)::int AS total FROM admin_broadcasts`;
-
+    const sql = getDb();
+    const { page, limit, offset } = parsePage(req.query, { limit: 20, max: 50 });
+    const [broadcasts, [{ total }]] = await Promise.all([
+      sql`
+        SELECT
+          b.*,
+          u.name      AS admin_name,
+          u.username  AS admin_username,
+          tu.name     AS target_user_name,
+          tu.username AS target_user_username,
+          (SELECT CASE WHEN COUNT(*) = 0 THEN NULL ELSE COUNT(*) FILTER (WHERE n.read) END
+           FROM notifications n WHERE n.broadcast_id = b.id)::int AS read
+        FROM admin_broadcasts b
+        JOIN  users u  ON u.id  = b.admin_id
+        LEFT JOIN users tu ON tu.id = b.target_user_id
+        ORDER BY b.created_at DESC
+        LIMIT ${limit} OFFSET ${offset}
+      `,
+      sql`SELECT COUNT(*)::int AS total FROM admin_broadcasts`,
+    ]);
     res.json({ broadcasts, total, page, limit });
   } catch (err) { next(err); }
 });

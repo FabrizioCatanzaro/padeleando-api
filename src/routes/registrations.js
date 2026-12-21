@@ -6,6 +6,7 @@
 //   GET    /api/registrations/tournament/:tournamentId   panel del organizador
 //   PATCH  /api/registrations/:id                 el organizador aprueba o rechaza
 //   PATCH  /api/registrations/:id/paid            el organizador marca el pago
+//   POST   /api/registrations/:id/checkout       link vigente para pagar la inscripción reservada
 //   POST   /api/registrations/mercadopago/webhook  aviso de Mercado Pago del cobro online
 //   POST   /api/registrations/tournament/:tournamentId/refund-all  reintegra todo y cierra la inscripción
 import { Router } from 'express';
@@ -19,12 +20,11 @@ import { parseAvailability, AvailabilityError } from '../lib/availability.js';
 import { checkRegistrationLevel } from '../lib/category.js';
 import {
   ACTIVE_STATUSES, capacityInPlayers, hasRoom, signupState, parseGuestPartner, summarize, publicSignup,
-  PAYMENT_HOLD_MINUTES, PAYMENT_GRACE_MINUTES,
+  PAYMENT_HOLD_MINUTES, PAYMENT_GRACE_MINUTES, paymentPlan, keepsDeposit,
 } from '../lib/registrations.js';
 import { usaFechas, esCopa, parseWhatsapp } from '../lib/copa.js';
 import { ORGANIZER_PLANS } from '../lib/planCatalog.js';
-import { quote } from '../lib/commission.js';
-import { createCheckout, fetchPayment, refundRegistration, externalRef } from '../lib/registrationPayment.js';
+import { createCheckout, fetchPayment, linkVigente, refundRegistration, externalRef } from '../lib/registrationPayment.js';
 
 const router = Router();
 
@@ -51,6 +51,7 @@ const TOURNAMENT_SQL = `
          t.signup_open, t.signup_price, t.signup_price_unit, t.signup_contacts, t.level,
          t.signup_capacity, t.signup_capacity_unit, t.signup_closes_at, t.rules,
          t.signup_online, t.signup_fee_payer, t.signup_payment_note,
+         t.signup_deposit_type, t.signup_deposit_value, t.signup_deposit_refundable, t.signup_pay_later,
          (u.mp_connected_at IS NOT NULL) AS owner_mp_connected,
          EXISTS (SELECT 1 FROM subscriptions s WHERE s.user_id = g.user_id AND s.status = 'active'
                    AND s.plan = ANY($2::text[])) AS owner_organizer,
@@ -153,7 +154,7 @@ function sendError(res, next, err) {
 }
 
 // ── POST /api/registrations ─────────────────────────────────────────────────
-// Body: { tournamentId, kind: 'solo'|'pair', partner?: { username } | { name, phone } }
+// Body: { tournamentId, kind: 'solo'|'pair', partner?: { username } | { name, phone }, pay?: 'full'|'deposit'|'club' }
 router.post('/', requireAuth, async (req, res, next) => {
   try {
     const { tournamentId, kind, partner, accept_rules } = req.body;
@@ -204,16 +205,17 @@ router.post('/', requireAuth, async (req, res, next) => {
       }
     }
 
-    const online = signup.online === true;
-    let amounts = null;
-    if (online) {
+    let plan = null;
+    if (signup.online === true) {
       if (!(Number(signup.price) > 0)) throw new HttpError(409, 'El torneo cobra online pero no tiene precio cargado');
+      try { plan = paymentPlan(signup, { pay: req.body.pay, kind, organizerPlan: t.owner_organizer }); }
+      catch (e) { throw new HttpError(400, e.message, 'pay_option'); }
+    }
+    const online = plan?.status === 'awaiting_payment';
+    if (online) {
       if (!t.owner_mp_connected) {
         throw new HttpError(409, 'El organizador todavía no habilitó el cobro online', 'payment_unavailable');
       }
-      amounts = quote({
-        price: Number(signup.price), unit: signup.unit, kind, payer: signup.fee_payer, organizerPlan: t.owner_organizer,
-      });
     }
     const expiresAt = online ? new Date(Date.now() + PAYMENT_HOLD_MINUTES * 60_000) : null;
 
@@ -222,15 +224,18 @@ router.post('/', requireAuth, async (req, res, next) => {
       INSERT INTO tournament_registrations
         (id, tournament_id, kind, created_by, p1_user_id, p2_user_id, p2_name, p2_phone, rules_accepted_at, availability,
          p2_availability, p1_whatsapp, p1_whatsapp_visible,
-         status, payment_status, price_amount, fee_amount, total_amount, payment_expires_at)
-      VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb, $11, $12, $13, $14, $15, $16, $17, $18) RETURNING *`,
+         status, payment_status, price_amount, fee_amount, total_amount, payment_expires_at,
+         balance_amount, deposit_refundable, pay_at_club)
+      VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb, $11, $12, $13, $14, $15, $16, $17, $18,
+              $19, $20, $21) RETURNING *`,
       [id, tournamentId, kind, me, p2UserId, p2Name, p2Phone, signup.rules ? new Date().toISOString() : null,
        // Solo los torneos con fixture por día piden disponibilidad y WhatsApp.
        pideDatos(t) ? jsonOrNull(availability) : null,
        pideDatos(t) && kind === 'pair' ? jsonOrNull(partnerAvailability) : null,
        pideDatos(t) ? whatsapp : null, pideDatos(t) && whatsapp ? whatsappVisible : false,
-       online ? 'awaiting_payment' : 'pending', online ? 'pending' : null,
-       amounts?.base ?? null, amounts?.fee ?? null, amounts?.total ?? null, expiresAt?.toISOString() ?? null]);
+       plan?.status ?? 'pending', plan?.payment_status ?? null,
+       plan?.price ?? null, plan?.fee ?? null, plan?.total ?? null, expiresAt?.toISOString() ?? null,
+       plan?.balance ?? null, plan?.refundable ?? true, plan?.payAtClub ?? false]);
 
     // Con cobro online, el organizador se entera recién cuando se acredita el pago (webhook).
     if (online) {
@@ -238,7 +243,7 @@ router.post('/', requireAuth, async (req, res, next) => {
       try {
         checkout = await createCheckout(sql, t.owner_id, {
           registrationId: id, groupId: t.group_id, tournamentId, tournamentName: t.name,
-          total: amounts.total, kind, expiresAt,
+          total: plan.total, kind, deposit: plan.balance > 0, expiresAt,
         });
       } catch (e) {
         console.error('No se pudo crear el pago de la inscripción:', e?.message ?? e);
@@ -254,6 +259,42 @@ router.post('/', requireAuth, async (req, res, next) => {
     if (p2UserId) await notify(q, [p2UserId], 'registration_partner', me, id);
 
     res.status(201).json(registration);
+  } catch (err) { sendError(res, next, err); }
+});
+
+// ── POST /api/registrations/:id/checkout ────────────────────────────────────
+// Link para pagar una inscripción reservada. Si el dueño cambió de cuenta, arma uno nuevo.
+router.post('/:id/checkout', requireAuth, async (req, res, next) => {
+  try {
+    const sql = getDb();
+    const [r] = await sql`
+      SELECT r.*, t.name AS tournament_name, t.group_id, g.user_id AS owner_id, u.mp_user_id,
+             (u.mp_connected_at IS NOT NULL) AS owner_mp_connected
+      FROM tournament_registrations r
+      JOIN tournaments t ON t.id = r.tournament_id
+      JOIN groups g ON g.id = t.group_id
+      JOIN users u ON u.id = g.user_id
+      WHERE r.id = ${req.params.id}`;
+    if (!r) throw new HttpError(404, 'Inscripción no encontrada');
+    if (r.p1_user_id !== req.user.id) throw new HttpError(403, 'No autorizado');
+    if (r.status !== 'awaiting_payment') throw new HttpError(409, 'Esta inscripción no tiene un pago pendiente');
+    if (new Date(r.payment_expires_at) <= new Date()) throw new HttpError(409, 'Venció el plazo para pagar. Inscribite de nuevo', 'payment_expired');
+    if (!r.owner_mp_connected) throw new HttpError(409, 'El organizador desvinculó su Mercado Pago. Hablá con él para pagar', 'payment_unavailable');
+    if (linkVigente(r, r.mp_user_id)) return res.json({ checkout_url: r.mp_init_point });
+
+    let checkout;
+    try {
+      checkout = await createCheckout(sql, r.owner_id, {
+        registrationId: r.id, groupId: r.group_id, tournamentId: r.tournament_id, tournamentName: r.tournament_name,
+        total: Number(r.total_amount), kind: r.kind, deposit: Number(r.balance_amount) > 0, expiresAt: r.payment_expires_at,
+      });
+    } catch (e) {
+      console.error('No se pudo rearmar el pago de la inscripción:', e?.message ?? e);
+      throw new HttpError(502, 'No pudimos iniciar el pago con Mercado Pago. Probá de nuevo en unos minutos', 'payment_error');
+    }
+    await sql`UPDATE tournament_registrations SET mp_preference_id = ${checkout.preference_id}, mp_init_point = ${checkout.init_point}
+              WHERE id = ${r.id} AND status = 'awaiting_payment'`;
+    res.json({ checkout_url: checkout.init_point });
   } catch (err) { sendError(res, next, err); }
 });
 
@@ -280,7 +321,7 @@ router.post('/mercadopago/webhook', async (req, res) => {
 
     const [paid] = await sql`
       UPDATE tournament_registrations
-      SET status = 'pending', paid = true, payment_status = 'approved', mp_payment_id = ${String(payment.id)}
+      SET status = 'pending', paid = (COALESCE(balance_amount, 0) = 0), payment_status = 'approved', mp_payment_id = ${String(payment.id)}
       WHERE id = ${r.id} AND status = 'awaiting_payment'
       RETURNING *`;
     const q = httpQuery(sql);
@@ -291,7 +332,7 @@ router.post('/mercadopago/webhook', async (req, res) => {
       // Pagó después de que venciera la reserva: se le devuelve todo.
       const [late] = await sql`
         UPDATE tournament_registrations
-        SET paid = true, payment_status = 'approved', mp_payment_id = ${String(payment.id)}
+        SET paid = (COALESCE(balance_amount, 0) = 0), payment_status = 'approved', mp_payment_id = ${String(payment.id)}
         WHERE id = ${r.id} AND mp_payment_id IS NULL RETURNING *`;
       if (late) await refundRegistration(sql, late, await groupManagers(q, r.group_id));
     }
@@ -312,6 +353,7 @@ router.get('/mine', requireAuth, async (req, res, next) => {
     const rows = await sql.query(`
       SELECT r.id, r.tournament_id, r.kind, r.status, r.reject_reason, r.paid, r.created_at, r.decided_at,
              r.payment_status, r.total_amount, r.mp_init_point, r.payment_expires_at,
+             r.price_amount, r.balance_amount, r.deposit_refundable, r.pay_at_club,
              r.p1_user_id, r.p2_user_id, r.p2_name,
              u1.name AS p1_user_name, u1.username AS p1_username,
              u2.name AS p2_user_name, u2.username AS p2_username,
@@ -352,6 +394,9 @@ router.get('/mine', requireAuth, async (req, res, next) => {
         partner_name: partner, level: signup.level, closes_at: signup.closes_at,
         price: signup.price ?? null, price_unit: signup.unit ?? null,
         payment_status: r.payment_status, total_amount: r.total_amount == null ? null : Number(r.total_amount),
+        price_amount: r.price_amount == null ? null : Number(r.price_amount),
+        balance_amount: r.balance_amount == null ? null : Number(r.balance_amount),
+        pay_at_club: r.pay_at_club, keeps_deposit: r.payment_status === 'approved' && keepsDeposit(r),
         checkout_url: r.status === 'awaiting_payment' && r.p1_user_id === me ? r.mp_init_point : null,
         payment_expires_at: r.payment_expires_at,
         can_cancel: ACTIVE_STATUSES.includes(r.status) && (state.open || r.status === 'awaiting_payment'),
@@ -393,6 +438,7 @@ router.get('/mine/:tournamentId', requireAuth, async (req, res, next) => {
         price: signup.price, price_unit: signup.unit,
         rules: signup.rules,
         online: signup.online && t.owner_mp_connected, fee_payer: signup.fee_payer, payment_note: signup.payment_note,
+        deposit_refundable: signup.deposit_refundable, pay_later: signup.pay_later,
       },
       // El WhatsApp de cada jugador lo ve él y su compañero; p2_phone es el del jugador 2, con o sin cuenta.
       registration: mine && {
@@ -524,10 +570,9 @@ router.post('/:id/cancel', requireAuth, async (req, res, next) => {
 
       const { rows: [updated] } = await q(
         `UPDATE tournament_registrations SET status = 'cancelled' WHERE id = $1 RETURNING *`, [r.id]);
-      return { ...updated, group_id: t.group_id };
+      return { updated, groupId: t.group_id, keep: keepsDeposit(r) };
     });
-    const { group_id, ...out } = result;
-    res.json(await refundAfter(out, group_id));
+    res.json(result.keep ? result.updated : await refundAfter(result.updated, result.groupId));
   } catch (err) { sendError(res, next, err); }
 });
 
@@ -723,11 +768,13 @@ router.patch('/:id/paid', requireAuth, async (req, res, next) => {
     if (typeof paid !== 'boolean') throw new HttpError(400, 'paid debe ser true o false');
     const sql = getDb();
     const [r] = await sql`
-      SELECT r.id, r.payment_status, t.group_id FROM tournament_registrations r
+      SELECT r.id, r.payment_status, r.balance_amount, t.group_id FROM tournament_registrations r
       JOIN tournaments t ON t.id = r.tournament_id WHERE r.id = ${req.params.id}`;
     if (!r) throw new HttpError(404, 'Inscripción no encontrada');
     if (!(await canManageGroup(sql, req.user.id, r.group_id))) throw new HttpError(403, 'No autorizado');
-    if (r.payment_status) throw new HttpError(409, 'Esta inscripción se pagó por la app: el pago lo maneja Mercado Pago');
+    // Con seña, a mano se marca el saldo que se paga en el club.
+    const saldo = r.payment_status === 'approved' && Number(r.balance_amount) > 0;
+    if (r.payment_status && !saldo) throw new HttpError(409, 'Esta inscripción se pagó por la app: el pago lo maneja Mercado Pago');
     const [updated] = await sql`
       UPDATE tournament_registrations SET paid = ${paid} WHERE id = ${r.id} RETURNING *`;
     res.json(updated);

@@ -6,6 +6,8 @@ import { championCard } from '../lib/homeChampions.js';
 import { listOpenFriendlies } from './friendlies.js';
 import { arNow } from '../lib/friendlies.js';
 import { parseAgendaRange } from '../lib/agenda.js';
+import { playerPrice } from '../lib/commission.js';
+import { ORGANIZER_PLANS } from '../lib/planCatalog.js';
 
 const router = Router();
 
@@ -80,6 +82,8 @@ router.get('/', async (req, res, next) => {
                c.id AS club_id, c.name AS club_name, c.photo_url AS club_photo_url, c.location_name AS club_location_name,
                t.flyer_url, (SELECT ph.url FROM tournament_photos ph WHERE ph.tournament_id = t.id AND ph.is_cover ORDER BY ph.created_at DESC LIMIT 1) AS cover_url,
                t.signup_price, t.signup_price_unit, t.signup_contacts,
+               (t.signup_online AND u.mp_connected_at IS NOT NULL) AS signup_online, t.signup_fee_payer,
+               EXISTS (SELECT 1 FROM subscriptions s WHERE s.user_id = g.user_id AND s.status = 'active' AND s.plan = ANY(${ORGANIZER_PLANS})) AS owner_organizer,
                g.signup_price      AS group_signup_price,
                g.signup_price_unit AS group_signup_price_unit,
                g.signup_contacts   AS group_signup_contacts,
@@ -198,7 +202,8 @@ router.get('/', async (req, res, next) => {
         );
         const cap = capacityInPlayers({ capacity, unit: capacity_unit, format: t.format });
         // Como en la inscripción: el cupo nunca se publica en números.
-        return { ...card(t), signup: { ...resolved, availability: availability(cap, t.used_players) } };
+        const price = playerPrice({ price: resolved.price, unit: resolved.unit, online: t.signup_online, payer: t.signup_fee_payer, organizerPlan: t.owner_organizer });
+        return { ...card(t), signup: { ...resolved, price, availability: availability(cap, t.used_players) } };
       }),
       featured,
       totals,
@@ -226,6 +231,8 @@ router.get('/calendar', async (req, res, next) => {
              (SELECT COUNT(*)::int FROM tournament_players tp WHERE tp.tournament_id = t.id) AS player_count,
              COALESCE(t.signup_open, g.signup_open, false) AS signup_open,
              COALESCE(t.signup_price, g.signup_price) AS signup_price,
+             (t.signup_online AND u.mp_connected_at IS NOT NULL) AS signup_online, t.signup_fee_payer,
+             EXISTS (SELECT 1 FROM subscriptions s WHERE s.user_id = g.user_id AND s.status = 'active' AND s.plan = ANY(${ORGANIZER_PLANS})) AS owner_organizer,
              COALESCE(t.signup_price_unit, g.signup_price_unit, 'player') AS signup_price_unit
       FROM   tournaments t
       JOIN   groups g ON g.id = t.group_id
@@ -240,7 +247,10 @@ router.get('/calendar', async (req, res, next) => {
       from, to,
       tournaments: rows.map((t) => ({
         ...card(t), live: t.live, player_count: t.player_count,
-        signup: { open: t.signup_open && t.status !== 'finished' && t.event_date >= today, price: t.signup_price, unit: t.signup_price_unit },
+        signup: {
+          open: t.signup_open && t.status !== 'finished' && t.event_date >= today, unit: t.signup_price_unit,
+          price: playerPrice({ price: t.signup_price, unit: t.signup_price_unit, online: t.signup_online, payer: t.signup_fee_payer, organizerPlan: t.owner_organizer }),
+        },
       })),
     });
   } catch (err) { next(err); }

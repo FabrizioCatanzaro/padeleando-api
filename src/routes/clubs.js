@@ -17,7 +17,8 @@ import { activityFrom, buildActivity } from '../lib/clubActivity.js';
 import { championCard } from '../lib/homeChampions.js';
 import { listOpenFriendlies } from './friendlies.js';
 import { CLUB_PLAN_ENABLED, plansWith } from '../lib/planCatalog.js';
-import { saveUserMp, exchangeCode } from '../lib/mpAccount.js';
+import { saveUserMp, exchangeCode, backWithResult } from '../lib/mpAccount.js';
+import { releasePendingLinks } from '../lib/registrationPayment.js';
 
 const router = Router();
 
@@ -109,7 +110,11 @@ router.get('/requests', requireAuth, requireAdmin, async (req, res, next) => {
     const rows = await sql`
       SELECT
         r.id, r.name, r.proposed_data, r.previous_data, r.status, r.created_at, r.reviewed_at,
-        r.created_club_id, r.club_id, cl.name AS club_name,
+        r.created_club_id, r.club_id, cl.name AS club_name, r.rejection_reason,
+        (SELECT json_build_object('id', c2.id, 'name', c2.name) FROM clubs c2
+         WHERE r.club_id IS NULL AND r.status = 'pending' AND c2.id IS DISTINCT FROM r.created_club_id
+           AND (c2.name ILIKE '%' || r.name || '%' OR r.name ILIKE '%' || c2.name || '%')
+         LIMIT 1) AS similar_club,
         CASE WHEN cl.id IS NOT NULL THEN jsonb_build_object(
           'name',             cl.name,
           'location_name',    cl.location_name,
@@ -117,7 +122,9 @@ router.get('/requests', requireAuth, requireAdmin, async (req, res, next) => {
           'contact_whatsapp', cl.contact_whatsapp,
           'courts',           cl.courts,
           'social_links',     cl.social_links,
-          'schedule',         cl.schedule
+          'schedule',         cl.schedule,
+          'lat',              cl.lat,
+          'lon',              cl.lon
         ) END AS current_data,
         u.id AS requester_id, u.name AS requester_name, u.username AS requester_username,
         u.avatar_url AS requester_avatar_url
@@ -182,7 +189,7 @@ router.post('/requests', requireAuth, async (req, res, next) => {
 
 // ── PATCH /api/clubs/requests/:id ────────────────────────────────────────────
 // Admin aprueba (crea el club precargado) o rechaza una solicitud.
-// Body: { action: 'approve' | 'reject' }
+// Body: { action: 'approve' | 'reject', rejection_reason? }
 router.patch('/requests/:id', requireAuth, requireAdmin, async (req, res, next) => {
   try {
     const sql    = getDb();
@@ -196,9 +203,10 @@ router.patch('/requests/:id', requireAuth, requireAdmin, async (req, res, next) 
       return res.status(400).json({ error: 'La solicitud ya fue procesada' });
 
     if (action === 'reject') {
+      const reason = String(req.body?.rejection_reason ?? '').trim().slice(0, 300) || null;
       const [updated] = await sql`
         UPDATE club_requests
-        SET status = 'rejected', reviewed_by = ${req.user.id}, reviewed_at = NOW()
+        SET status = 'rejected', reviewed_by = ${req.user.id}, reviewed_at = NOW(), rejection_reason = ${reason}
         WHERE id = ${request.id}
         RETURNING id, status
       `;
@@ -208,7 +216,7 @@ router.patch('/requests/:id', requireAuth, requireAdmin, async (req, res, next) 
         await sql`
           INSERT INTO notifications (id, user_id, type, actor_id, entity_id, body)
           VALUES (${uid()}, ${request.requested_by}, 'club_request', ${req.user.id}, ${request.id},
-                  ${`Tu solicitud para "${request.name}" fue rechazada`})
+                  ${`Tu solicitud para "${request.name}" fue rechazada${reason ? `. Motivo: ${reason}` : ''}`})
         `;
       } catch (notifyErr) {
         console.error('No se pudo notificar el rechazo de la solicitud de club:', notifyErr.message);
@@ -1198,17 +1206,25 @@ router.get('/mercadopago/callback', async (req, res) => {
   const fail = (clubId) => res.redirect(`${process.env.FRONTEND_URL}/club/${clubId ?? ''}?mp=error`);
   try {
     const { code, state } = req.query;
-    let clubId, userId;
+    let clubId, userId, backPath;
     try {
-      ({ clubId, userId } = jwt.verify(state, MP_STATE_SECRET));
+      ({ clubId, userId, back: backPath } = jwt.verify(state, MP_STATE_SECRET));
     } catch {
       return fail(null);
     }
     // La misma redirect_uri sirve al organizador que vincula su cuenta para cobrar inscripciones.
     if (userId) {
-      const back = (r) => res.redirect(`${process.env.FRONTEND_URL}/torneos/organizar?mp=${r}`);
+      const back = (r) => res.redirect(`${process.env.FRONTEND_URL}${backWithResult(backPath, r)}`);
       if (!code) return back('error');
-      try { await saveUserMp(getDb(), userId, await exchangeCode(code)); return back('connected'); }
+      try {
+        const sql = getDb();
+        const [data, [prev]] = await Promise.all([
+          exchangeCode(code), sql`SELECT mp_user_id FROM users WHERE id = ${userId}`,
+        ]);
+        if (prev?.mp_user_id && prev.mp_user_id !== String(data.user_id)) await releasePendingLinks(sql, userId);
+        await saveUserMp(sql, userId, data);
+        return back('connected');
+      }
       catch (e) { console.error('Error al vincular Mercado Pago del organizador:', e.message); return back('error'); }
     }
     if (!code) return fail(clubId);

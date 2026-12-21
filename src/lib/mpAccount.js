@@ -5,7 +5,21 @@ const STATE_SECRET = () => process.env.JWT_SECRET;
 // El token de OAuth dura ~180 días: se renueva antes.
 const REFRESH_AFTER_DAYS = 150;
 
-export const connectState = (userId) => jwt.sign({ userId }, STATE_SECRET(), { expiresIn: '10m' });
+export const CONNECT_BACK = '/torneos/cobros';
+
+/** Página de la app a la que se vuelve después de vincular; cualquier otra cosa cae en Cobros. */
+export function safeBack(back) {
+  return typeof back === 'string' && /^\/(cat|torneos)\/[\w\-/]*(\?[\w\-=&]*)?$/.test(back) && !back.includes('//')
+    ? back : CONNECT_BACK;
+}
+
+export const backWithResult = (back, result) => {
+  const path = safeBack(back);
+  return `${path}${path.includes('?') ? '&' : '?'}mp=${result}`;
+};
+
+export const connectState = (userId, back) =>
+  jwt.sign({ userId, back: safeBack(back) }, STATE_SECRET(), { expiresIn: '10m' });
 
 export function authorizeUrl(state) {
   return `https://auth.mercadopago.com/authorization?client_id=${process.env.MP_CLIENT_ID}`
@@ -34,6 +48,18 @@ export async function saveUserMp(sql, userId, data) {
         mp_connected_at = NOW()
     WHERE id = ${userId}
   `;
+}
+
+/** Nombre de la cuenta vinculada, para que el dueño sepa cuál es; null si Mercado Pago no responde. */
+export async function mpAccountInfo(token) {
+  try {
+    const res = await fetch('https://api.mercadopago.com/users/me', {
+      headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(4000),
+    });
+    if (!res.ok) return null;
+    const { email, nickname } = await res.json();
+    return { email: email ?? null, nickname: nickname ?? null };
+  } catch { return null; }
 }
 
 /** Token vigente del organizador, renovado si hace falta; null si no vinculó. */

@@ -29,7 +29,7 @@ router.post('/', requireAuth, async (req, res, next) => {
     const sql = getDb();
 
     const [tournament] = await sql`
-      SELECT t.id, t.name, t.status, t.group_id, g.user_id AS owner_id
+      SELECT t.id, t.name, t.group_id, g.user_id AS owner_id
       FROM tournaments t
       JOIN groups g ON g.id = t.group_id
       WHERE t.id = ${tournamentId}
@@ -38,16 +38,17 @@ router.post('/', requireAuth, async (req, res, next) => {
     if (await canManageGroup(sql, req.user.id, tournament.group_id)) {
       return res.status(409).json({ error: 'Sos organizador de este torneo' });
     }
-    if (tournament.status === 'finished') {
-      return res.status(400).json({ error: 'El torneo ya terminó' });
-    }
 
+    // Una cuenta ocupa un solo lugar por categoría.
     const [alreadyPlayer] = await sql`
-      SELECT p.id FROM players p
-      INNER JOIN tournament_players tp ON tp.player_id = p.id AND tp.tournament_id = ${tournamentId}
+      SELECT p.name FROM players p
+      INNER JOIN group_players gp ON gp.player_id = p.id AND gp.group_id = ${tournament.group_id}
       WHERE p.user_id = ${req.user.id}
+      LIMIT 1
     `;
-    if (alreadyPlayer) return res.status(409).json({ error: 'Ya estás en este torneo' });
+    if (alreadyPlayer) {
+      return res.status(409).json({ error: `Ya jugás en esta categoría como "${alreadyPlayer.name}"` });
+    }
 
     // Jugador específico que el solicitante quiere reclamar (opcional). Debe estar
     // en el torneo y no tener cuenta vinculada todavía.
@@ -119,8 +120,10 @@ router.get('/my-status/:tournamentId', requireAuth, async (req, res, next) => {
 
       sql`
         SELECT p.id FROM players p
-        INNER JOIN tournament_players tp ON tp.player_id = p.id AND tp.tournament_id = ${tournamentId}
+        INNER JOIN group_players gp ON gp.player_id = p.id
+        INNER JOIN tournaments t ON t.group_id = gp.group_id AND t.id = ${tournamentId}
         WHERE p.user_id = ${req.user.id}
+        LIMIT 1
       `,
 
       sql`
@@ -205,9 +208,10 @@ router.patch('/:id', requireAuth, async (req, res, next) => {
 
     const sql = getDb();
     const [request] = await sql`
-      SELECT tjr.*, t.group_id
+      SELECT tjr.*, t.group_id, rp.name AS requested_player_name
       FROM tournament_join_requests tjr
       JOIN tournaments t ON t.id = tjr.tournament_id
+      LEFT JOIN players rp ON rp.id = tjr.requested_player_id
       WHERE tjr.id = ${req.params.id}
     `;
     if (!request) return res.status(404).json({ error: 'Solicitud no encontrada' });
@@ -230,10 +234,13 @@ router.patch('/:id', requireAuth, async (req, res, next) => {
         [req.params.id, action === 'accept' ? 'accepted' : 'rejected', action === 'accept' ? playerId : null]
       );
       if (!claimed) return { status: 409, error: 'La solicitud ya fue procesada' };
-      if (action === 'reject') return { updated: claimed };
+      if (action === 'reject') {
+        await notifyDecision(client, request, req.user.id, 'rejected', request.requested_player_name);
+        return { updated: claimed };
+      }
 
       const { rows: [player] } = await client.query(
-        `SELECT p.id, p.user_id FROM players p
+        `SELECT p.id, p.name, p.user_id FROM players p
          JOIN tournament_players tp ON tp.player_id = p.id AND tp.tournament_id = $1
          WHERE p.id = $2 FOR UPDATE OF p`,
         [request.tournament_id, playerId]
@@ -258,6 +265,7 @@ router.patch('/:id', requireAuth, async (req, res, next) => {
          WHERE id = $2`,
         [request.user_id, playerId]
       );
+      await notifyDecision(client, request, req.user.id, 'accepted', player.name);
       return { updated: claimed };
     });
 
@@ -269,6 +277,15 @@ router.patch('/:id', requireAuth, async (req, res, next) => {
     next(err);
   }
 });
+
+// entity_id es el torneo: la solicitud se borra si el jugador vuelve a pedir.
+function notifyDecision(client, request, actorId, decision, playerName) {
+  return client.query(
+    `INSERT INTO notifications (id, user_id, type, actor_id, entity_id, title, body)
+     VALUES ($1, $2, 'join_request_decided', $3, $4, $5, $6)`,
+    [uid(), request.user_id, actorId, request.tournament_id, decision, playerName ?? null]
+  );
+}
 
 function httpError(status, message) {
   const err = new Error(message);
