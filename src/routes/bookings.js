@@ -33,7 +33,8 @@ router.get('/mine', requireAuth, async (req, res, next) => {
              b.decision_reason, b.decided_at, b.created_at,
              b.pay_mode, b.online_amount, b.deposit_amount, b.balance_amount, b.amount_paid,
              b.hold_until, b.cancel_until, b.refund_amount, b.refund_status,
-             CASE WHEN b.status = 'awaiting_payment' THEN b.mp_init_point END AS checkout_url
+             CASE WHEN b.status = 'awaiting_payment' THEN b.mp_init_point END AS checkout_url,
+             CASE WHEN b.status = 'rejected' THEN CASE WHEN b.decided_by = b.user_id THEN 'me' WHEN b.decided_by IS NOT NULL THEN 'club' END END AS closed_by
       FROM bookings b
       JOIN clubs c ON c.id = b.club_id
       LEFT JOIN club_courts cc ON cc.id = b.court_id
