@@ -1269,3 +1269,38 @@ CREATE TABLE IF NOT EXISTS club_extras (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_club_extras_club ON club_extras(club_id);
+
+-- Etapa C · caja: cada apertura es un turno; los movimientos cuelgan del turno
+CREATE TABLE IF NOT EXISTS club_cash_sessions (
+  id            TEXT PRIMARY KEY,
+  club_id       TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  register_id   TEXT NOT NULL REFERENCES club_registers(id) ON DELETE CASCADE,
+  opened_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  opened_by     TEXT REFERENCES users(id) ON DELETE SET NULL,
+  opening_float NUMERIC(12,2) NOT NULL DEFAULT 0,
+  closed_at     TIMESTAMPTZ,
+  closed_by     TEXT REFERENCES users(id) ON DELETE SET NULL,
+  expected      JSONB,
+  counted       JSONB,
+  difference    NUMERIC(12,2),
+  close_note    TEXT,
+  next_float    NUMERIC(12,2),
+  withdrawn     NUMERIC(12,2)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_cash_session_open ON club_cash_sessions(register_id) WHERE closed_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_cash_sessions_club ON club_cash_sessions(club_id, opened_at DESC);
+CREATE TABLE IF NOT EXISTS club_cash_movements (
+  id         TEXT PRIMARY KEY,
+  club_id    TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  session_id TEXT NOT NULL REFERENCES club_cash_sessions(id) ON DELETE CASCADE,
+  kind       TEXT NOT NULL CHECK (kind IN ('opening', 'in', 'out', 'sale')),
+  method_id  TEXT NOT NULL REFERENCES club_payment_methods(id),
+  amount     NUMERIC(12,2) NOT NULL CHECK (amount >= 0),
+  reason     TEXT,
+  note       TEXT,
+  ref_type   TEXT,
+  ref_id     TEXT,
+  created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_cash_movements_session ON club_cash_movements(session_id, created_at);

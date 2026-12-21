@@ -1,0 +1,178 @@
+import { Router } from 'express';
+import { getDb } from '../db.js';
+import { uid } from '../uid.js';
+import { requireAuth } from '../middleware/auth.js';
+import { requireClubCash } from '../middleware/access.js';
+import { parseOpen, parseMovement, expectedByMethod, closeSummary } from '../lib/cashRegister.js';
+import { loadShop } from './clubShop.js';
+
+const router = Router();
+const money = (v) => (v == null ? null : Number(v));
+
+function cashQueries(sql, clubId) {
+  return Promise.all([
+    sql`
+      SELECT r.id, r.name, r.is_main, r.opening_float,
+             s.id AS session_id, s.opened_at, s.opening_float AS session_float, u.name AS opened_by_name,
+             (SELECT p.next_float FROM club_cash_sessions p
+              WHERE p.register_id = r.id AND p.closed_at IS NOT NULL ORDER BY p.closed_at DESC LIMIT 1) AS last_next_float
+      FROM club_registers r
+      LEFT JOIN club_cash_sessions s ON s.register_id = r.id AND s.closed_at IS NULL
+      LEFT JOIN users u ON u.id = s.opened_by
+      WHERE r.club_id = ${clubId} AND r.active
+      ORDER BY r.sort_order, r.created_at
+    `,
+    sql`SELECT id, kind, name, active FROM club_payment_methods WHERE club_id = ${clubId} ORDER BY sort_order, created_at`,
+    sql`
+      SELECT m.id, m.session_id, m.kind, m.method_id, m.amount, m.reason, m.note, m.ref_type, m.created_at, u.name AS created_by_name
+      FROM club_cash_movements m
+      JOIN club_cash_sessions s ON s.id = m.session_id AND s.closed_at IS NULL
+      LEFT JOIN users u ON u.id = m.created_by
+      WHERE m.club_id = ${clubId}
+      ORDER BY m.created_at DESC
+      LIMIT 1000
+    `,
+    sql`
+      SELECT id, name, stock_qty, stock_min FROM club_products
+      WHERE club_id = ${clubId} AND active AND track_stock AND (stock_qty <= 0 OR (stock_min IS NOT NULL AND stock_qty < stock_min))
+      ORDER BY stock_qty, lower(name) LIMIT 6
+    `,
+  ]);
+}
+
+/** Cajas del club con su turno abierto, lo esperado por medio y los movimientos del turno. */
+export async function loadCash(sql, clubId) {
+  let rows = await cashQueries(sql, clubId);
+  if (!rows[0].length) {
+    await loadShop(sql, clubId);
+    rows = await cashQueries(sql, clubId);
+  }
+  const [registers, methods, movements, lowStock] = rows;
+  const mv = movements.map((m) => ({ ...m, amount: money(m.amount) }));
+  return {
+    registers: registers.map((r) => {
+      const own = r.session_id ? mv.filter((m) => m.session_id === r.session_id) : [];
+      return {
+        id: r.id, name: r.name, is_main: r.is_main,
+        suggested_float: money(r.last_next_float ?? r.opening_float),
+        session: r.session_id ? {
+          id: r.session_id, opened_at: r.opened_at, opened_by_name: r.opened_by_name, opening_float: money(r.session_float),
+          expected: expectedByMethod(own), movements: own,
+        } : null,
+      };
+    }),
+    payment_methods: methods,
+    low_stock: lowStock,
+  };
+}
+
+router.get('/clubs/:id/cash', requireAuth, requireClubCash, async (req, res, next) => {
+  try {
+    res.json(await loadCash(getDb(), req.params.id));
+  } catch (err) { next(err); }
+});
+
+// POST /api/clubs/:id/cash/open: abre un turno con su fondo en efectivo
+router.post('/clubs/:id/cash/open', requireAuth, requireClubCash, async (req, res, next) => {
+  try {
+    const { opening_float, error } = parseOpen(req.body);
+    if (error) return res.status(400).json({ error });
+    const sql = getDb();
+    const clubId = req.params.id;
+    const [opened] = await sql`
+      WITH reg AS (SELECT id FROM club_registers WHERE id = ${req.body?.register_id ?? null} AND club_id = ${clubId} AND active),
+      cash AS (SELECT id FROM club_payment_methods WHERE club_id = ${clubId} AND kind = 'cash'),
+      s AS (
+        INSERT INTO club_cash_sessions (id, club_id, register_id, opened_by, opening_float)
+        SELECT ${uid()}, ${clubId}, reg.id, ${req.user.id}, ${opening_float} FROM reg
+        ON CONFLICT DO NOTHING
+        RETURNING id
+      )
+      INSERT INTO club_cash_movements (id, club_id, session_id, kind, method_id, amount, created_by)
+      SELECT ${uid()}, ${clubId}, s.id, 'opening', cash.id, ${opening_float}, ${req.user.id} FROM s, cash
+      RETURNING session_id
+    `;
+    if (!opened) return res.status(409).json({ error: 'Esa caja ya está abierta o no existe' });
+    res.status(201).json(await loadCash(sql, clubId));
+  } catch (err) { next(err); }
+});
+
+// POST /api/clubs/:id/cash/movements: ingreso o egreso a mano en un turno abierto
+router.post('/clubs/:id/cash/movements', requireAuth, requireClubCash, async (req, res, next) => {
+  try {
+    const sql = getDb();
+    const clubId = req.params.id;
+    const methods = await sql`SELECT id FROM club_payment_methods WHERE club_id = ${clubId} AND active`;
+    const { movement: m, error } = parseMovement(req.body, { methodIds: methods.map((x) => x.id) });
+    if (error) return res.status(400).json({ error });
+    const [row] = await sql`
+      INSERT INTO club_cash_movements (id, club_id, session_id, kind, method_id, amount, reason, note, created_by)
+      SELECT ${uid()}, ${clubId}, s.id, ${m.kind}, ${m.method_id}, ${m.amount}, ${m.reason}, ${m.note}, ${req.user.id}
+      FROM club_cash_sessions s
+      WHERE s.id = ${req.body?.session_id ?? null} AND s.club_id = ${clubId} AND s.closed_at IS NULL
+      RETURNING id
+    `;
+    if (!row) return res.status(409).json({ error: 'La caja está cerrada' });
+    res.status(201).json(await loadCash(sql, clubId));
+  } catch (err) { next(err); }
+});
+
+// POST /api/clubs/:id/cash/sessions/:sessionId/close: arqueo por medio y cierre
+router.post('/clubs/:id/cash/sessions/:sessionId/close', requireAuth, requireClubCash, async (req, res, next) => {
+  try {
+    const sql = getDb();
+    const clubId = req.params.id;
+    const sessionId = req.params.sessionId;
+    const [[session], movements, methods] = await Promise.all([
+      sql`SELECT id FROM club_cash_sessions WHERE id = ${sessionId} AND club_id = ${clubId} AND closed_at IS NULL`,
+      sql`SELECT kind, method_id, amount FROM club_cash_movements WHERE session_id = ${sessionId}`,
+      sql`SELECT id, kind, active FROM club_payment_methods WHERE club_id = ${clubId} ORDER BY sort_order, created_at`,
+    ]);
+    if (!session) return res.status(409).json({ error: 'La caja ya está cerrada' });
+    const used = new Set(movements.map((m) => m.method_id));
+    const methodIds = methods.filter((m) => m.active || used.has(m.id)).map((m) => m.id);
+    const cashId = methods.find((m) => m.kind === 'cash')?.id;
+    const sum = closeSummary({
+      expected: expectedByMethod(movements), counted: req.body?.counted, methodIds,
+      cashMethodId: cashId, nextFloat: req.body?.next_float, note: req.body?.note,
+    });
+    if (sum.error) return res.status(400).json({ error: sum.error });
+    const [closed] = await sql`
+      UPDATE club_cash_sessions SET closed_at = NOW(), closed_by = ${req.user.id},
+             expected = ${JSON.stringify(sum.expected)}::jsonb, counted = ${JSON.stringify(sum.counted)}::jsonb,
+             difference = ${sum.difference}, close_note = ${sum.note}, next_float = ${sum.next_float}, withdrawn = ${sum.withdrawn}
+      WHERE id = ${sessionId} AND club_id = ${clubId} AND closed_at IS NULL
+        AND (SELECT COUNT(*) FROM club_cash_movements WHERE session_id = ${sessionId}) = ${movements.length}
+      RETURNING id
+    `;
+    if (!closed) return res.status(409).json({ error: 'Entró un movimiento mientras cerrabas. Revisá el arqueo.' });
+    res.json({ ...(await loadCash(sql, clubId)), closed: { id: sessionId, difference: sum.difference, withdrawn: sum.withdrawn, next_float: sum.next_float } });
+  } catch (err) { next(err); }
+});
+
+// GET /api/clubs/:id/cash/history?register=&before=: cierres anteriores, de a 20
+router.get('/clubs/:id/cash/history', requireAuth, requireClubCash, async (req, res, next) => {
+  try {
+    const sql = getDb();
+    const register = typeof req.query.register === 'string' ? req.query.register : null;
+    const before = typeof req.query.before === 'string' && !Number.isNaN(Date.parse(req.query.before)) ? req.query.before : null;
+    const rows = await sql`
+      SELECT s.id, s.register_id, r.name AS register_name, s.opened_at, s.closed_at, s.opening_float,
+             s.expected, s.counted, s.difference, s.close_note, s.next_float, s.withdrawn,
+             uo.name AS opened_by_name, uc.name AS closed_by_name,
+             (SELECT COUNT(*)::int FROM club_cash_movements m WHERE m.session_id = s.id) AS movements
+      FROM club_cash_sessions s
+      JOIN club_registers r ON r.id = s.register_id
+      LEFT JOIN users uo ON uo.id = s.opened_by
+      LEFT JOIN users uc ON uc.id = s.closed_by
+      WHERE s.club_id = ${req.params.id} AND s.closed_at IS NOT NULL
+        AND (${register}::text IS NULL OR s.register_id = ${register})
+        AND (${before}::timestamptz IS NULL OR s.closed_at < ${before}::timestamptz)
+      ORDER BY s.closed_at DESC
+      LIMIT 20
+    `;
+    res.json(rows.map((r) => ({ ...r, opening_float: money(r.opening_float), difference: money(r.difference), next_float: money(r.next_float), withdrawn: money(r.withdrawn) })));
+  } catch (err) { next(err); }
+});
+
+export default router;

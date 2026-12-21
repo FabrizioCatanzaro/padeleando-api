@@ -152,3 +152,6 @@ export const requireClubOwner = clubGuard(null, false);
 // Catálogo del club: lo ve quien vende o maneja stock, lo edita quien maneja stock o la configuración
 export const requireClubShopRead = clubGuard(['caja', 'stock', 'config'], false);
 export const requireClubCatalog = clubGuard(['stock', 'config'], false);
+
+// Caja: abrir, cobrar, ingresos, egresos y cierre
+export const requireClubCash = clubGuard('caja', false);
