@@ -1188,6 +1188,35 @@ function groupPrice(court, bands, items) {
   return { totalPrice: total, price: total != null ? Math.round((total / items.length) * 100) / 100 : null };
 }
 
+// PATCH /api/clubs/:id/booking-settings: solo la configuración de reservas, sin tocar los datos del club
+router.patch('/:id/booking-settings', requireAuth, requireClubManage, async (req, res, next) => {
+  try {
+    const horizon = parseBookingHorizon(req.body?.booking_horizon_days);
+    if (horizon.error) return res.status(400).json({ error: horizon.error });
+    const parsed = parsePayConfig(req.body);
+    if (parsed.error) return res.status(400).json({ error: parsed.error });
+    const pc = parsed.fields;
+    const sql = getDb();
+    const [club] = await sql`
+      UPDATE clubs SET
+        booking_horizon_days = COALESCE(${horizon.value ?? null}::int, booking_horizon_days),
+        booking_auto_confirm = COALESCE(${pc.booking_auto_confirm ?? null}::boolean, booking_auto_confirm),
+        booking_pay_full     = CASE WHEN ${'booking_pay_full' in pc}::boolean THEN ${pc.booking_pay_full ?? null}::boolean ELSE booking_pay_full END,
+        booking_pay_deposit  = COALESCE(${pc.booking_pay_deposit ?? null}::boolean, booking_pay_deposit),
+        booking_pay_club     = CASE WHEN ${'booking_pay_club' in pc}::boolean THEN ${pc.booking_pay_club ?? null}::boolean ELSE booking_pay_club END,
+        booking_deposit_type = CASE WHEN ${'booking_deposit_type' in pc}::boolean THEN ${pc.booking_deposit_type ?? null} ELSE booking_deposit_type END,
+        booking_deposit_value = CASE WHEN ${'booking_deposit_value' in pc}::boolean THEN ${pc.booking_deposit_value ?? null}::numeric ELSE booking_deposit_value END,
+        booking_cancel_hours = COALESCE(${pc.booking_cancel_hours ?? null}::int, booking_cancel_hours),
+        booking_daily_mail   = COALESCE(${pc.booking_daily_mail ?? null}::boolean, booking_daily_mail),
+        booking_mail_each    = COALESCE(${pc.booking_mail_each ?? null}::boolean, booking_mail_each)
+      WHERE id = ${req.params.id}
+      RETURNING booking_horizon_days, booking_auto_confirm, booking_pay_full, booking_pay_deposit, booking_deposit_type,
+                booking_deposit_value, booking_pay_club, booking_cancel_hours, booking_daily_mail, booking_mail_each
+    `;
+    res.json(club);
+  } catch (err) { next(err); }
+});
+
 // PUT /api/clubs/:id/pricing: reemplaza las franjas en el orden recibido y el adicional de luz
 router.put('/:id/pricing', requireAuth, requireClubManage, async (req, res, next) => {
   try {

@@ -95,7 +95,7 @@ async function agendas(sql) {
       items.push({ start: times[0], end: end(times[times.length - 1], 30), court: t.court, who: t.who ?? 'Turno fijo', tag: 'fijo', pay: d.state === 'aviso' ? 'Avisó que no viene' : 'Paga en el club' });
     }
     if (!items.length) continue;
-    const content = agendaContent(club.name, tomorrow, items, `${front}/club/${club.id}?tab=gestion`);
+    const content = agendaContent(club.name, tomorrow, items, `${front}/club/${club.id}/panel`);
     for (const p of people.filter((x) => x.club_id === club.id)) messages.push({ kind: 'agenda', email: p.email, name: p.name, content });
   }
   await dispatch(messages);

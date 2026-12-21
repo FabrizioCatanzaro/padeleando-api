@@ -265,6 +265,73 @@ router.delete('/clubs/:id/fixed-turns/:turnId', requireAuth, requireClubBookingM
   } catch (err) { next(err); }
 });
 
+// GET /api/clubs/:id/agenda?date=: el día del club para el panel, con nombres, pagos, turnos fijos y pendientes
+router.get('/clubs/:id/agenda', requireAuth, requireClubBookingManage, async (req, res, next) => {
+  try {
+    const sql = getDb();
+    const today = arNow().date;
+    const date = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.date ?? '')) ? req.query.date : today;
+    const next = addDaysStr(date, 1);
+    const [bookings, turns, pending, avisos] = await Promise.all([
+      sql`
+        SELECT b.id, b.group_id, b.court_id, cc.name AS court_name, b.date, b.start_time, b.duration_minutes, b.price,
+               b.status, b.guest_name, b.guest_contact, b.user_id, u.username AS user_username, u.avatar_url AS user_avatar_url,
+               b.decision_reason, b.decided_at, b.created_at, b.payment_status, b.pay_mode, b.online_amount, b.deposit_amount,
+               b.balance_amount, b.amount_paid, b.hold_until, b.cancel_until, b.refund_amount, b.refund_status,
+               b.balance_paid_at, bu.name AS balance_paid_by_name, cu.name AS created_by_name, du.name AS decided_by_name
+        FROM bookings b
+        LEFT JOIN club_courts cc ON cc.id = b.court_id
+        LEFT JOIN users u ON u.id = b.user_id
+        LEFT JOIN users cu ON cu.id = b.created_by
+        LEFT JOIN users du ON du.id = b.decided_by
+        LEFT JOIN users bu ON bu.id = b.balance_paid_by
+        WHERE b.club_id = ${req.params.id} AND b.date BETWEEN ${date} AND ${next}
+          AND (b.status IN ('pending', 'confirmed') OR (b.status = 'awaiting_payment' AND b.hold_until > NOW()))
+        ORDER BY b.date, b.start_time
+      `,
+      sql`
+        SELECT t.id, t.court_id, t.weekday, t.start_time, t.slots, t.starts_on, t.ends_on, t.user_id, t.guest_name, t.guest_contact,
+               cc.name AS court_name, u.name AS user_name, u.username AS user_username,
+               COALESCE((SELECT json_agg(json_build_object('date', s.date, 'kind', s.kind)) FROM club_fixed_turn_skips s
+                         WHERE s.turn_id = t.id AND s.date BETWEEN ${date} AND ${next}), '[]') AS skips
+        FROM club_fixed_turns t JOIN club_courts cc ON cc.id = t.court_id LEFT JOIN users u ON u.id = t.user_id
+        WHERE t.club_id = ${req.params.id} AND t.starts_on <= ${next} AND (t.ends_on IS NULL OR t.ends_on >= ${date})
+      `,
+      sql`
+        SELECT b.group_id, MIN(b.date) AS date, MIN(to_char(b.start_time, 'HH24:MI')) AS start, MAX(b.start_time + make_interval(mins => b.duration_minutes)) AS end_ts,
+               MIN(b.guest_name) AS guest_name, MIN(cc.name) AS court_name, MIN(b.pay_mode) AS pay_mode, MAX(b.amount_paid) AS amount_paid,
+               MAX(b.balance_amount) AS balance_amount, SUM(b.price) AS total
+        FROM bookings b LEFT JOIN club_courts cc ON cc.id = b.court_id
+        WHERE b.club_id = ${req.params.id} AND b.status = 'pending' AND b.date >= ${today}
+        GROUP BY b.group_id ORDER BY MIN(b.date), MIN(b.start_time) LIMIT 30
+      `,
+      sql`
+        SELECT s.turn_id, s.date, t.start_time, t.slots, cc.name AS court_name, COALESCE(t.guest_name, u.name) AS who
+        FROM club_fixed_turn_skips s JOIN club_fixed_turns t ON t.id = s.turn_id
+        JOIN club_courts cc ON cc.id = t.court_id LEFT JOIN users u ON u.id = t.user_id
+        WHERE t.club_id = ${req.params.id} AND s.kind = 'aviso' AND s.date >= ${today}
+        ORDER BY s.date LIMIT 30
+      `,
+    ]);
+    const fixed = [];
+    for (const t of turns) {
+      for (const d of turnDates(t, date, next, t.skips)) {
+        if (d.state === 'salteada' || d.state === 'liberada') continue;
+        fixed.push({
+          turn_id: t.id, date: d.date, state: d.state, court_id: t.court_id, court_name: t.court_name,
+          start: String(t.start_time).slice(0, 5), end: endTime(t), slots: t.slots,
+          who: t.guest_name ?? t.user_name ?? 'Turno fijo', user_username: t.user_username, guest_contact: t.guest_contact,
+        });
+      }
+    }
+    res.json({
+      date, bookings, fixed,
+      pending: pending.map(({ end_ts, ...p }) => ({ ...p, end: String(end_ts).slice(0, 5) })),
+      avisos: avisos.map((a) => ({ ...a, start: String(a.start_time).slice(0, 5), end: endTime(a) })),
+    });
+  } catch (err) { next(err); }
+});
+
 // GET /api/bookings/fixed: turnos fijos del jugador con sus próximas fechas
 router.get('/bookings/fixed', requireAuth, async (req, res, next) => {
   try {

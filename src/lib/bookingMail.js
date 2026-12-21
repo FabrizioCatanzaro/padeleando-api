@@ -132,7 +132,7 @@ export async function notifyBooking(sql, event, groupId, extra = {}) {
     if (!g) return;
     const front = process.env.FRONTEND_URL ?? '';
     const isClub = event.startsWith('club_');
-    const content = bookingMailContent(event, { ...g, ...extra }, { url: `${front}/club/${g.club_id}?tab=${isClub ? 'gestion' : 'reservar'}` });
+    const content = bookingMailContent(event, { ...g, ...extra }, { url: isClub ? `${front}/club/${g.club_id}/panel` : `${front}/club/${g.club_id}?tab=reservar` });
     if (!content) return;
     if (!isClub) {
       const kind = event === 'reminder' ? 'reminders' : 'bookings';
