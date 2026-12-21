@@ -8,8 +8,9 @@ The **React frontend lives in a separate repo** (`c:\Users\Fabry\Programacion\pa
 
 ---
 
-## Current Status (updated 2026-11-28)
+## Current Status (updated 2026-12-20)
 
+- **In progress: Panel de admin** — branch `feat/admin` (both repos). New admin endpoints, broadcast by segment, `users.last_seen_at` and `admin_actions` (see [Panel de admin](#panel-de-admin)). Plan: Project doc `claude/admin-plan.md`. Queries tested on the Neon branch `admin-dev`.
 - **In progress: Vista del torneo** — branch `feat/torneo-vista` (both repos), the seven stages done: the live match lives on the server (see [En vivo](#en-vivo)), and the tournament and public-view GETs answer in one round with the viewer seed (see [HTTP behavior](#http-behavior)). Plan: Project doc `claude/torneo-vista-plan.md`. Mockups: https://claude.ai/artifact/PV5BG3fPkNN1TXBDZyN9We. `matches.started_at` is already in production; the Neon branch `torneo-vista-dev` was deleted.
 - **In progress: Perfil de club** — branch `feat/club-perfil` (both repos), pending the real test. Services, email, floor color, gallery, follows, the Resumen data in `GET /clubs/:id/events` and bookings after midnight (see [Perfil de club](#perfil-de-club)). Schema tested on the Neon branch `club-perfil-dev`.
 - **In progress: Cards de torneo** — branch `feat/cards-torneo` (both repos). Photo, level and organizer on every tournament card, plus `GET /api/home/calendar` (see [Portada del visitante](#portada-del-visitante)).
@@ -271,6 +272,20 @@ Route sizes are uneven on purpose: `groups.js` (~1.2k lines) and `tournaments.js
 - `signup[].signup` carries `level` and `availability` (`open`/`few`/`full`), never the capacity or the count.
 - `card()` (live, upcoming, signup) carries `flyer_url`, `cover_url` (the tournament's `is_cover` photo) and `level` (`COALESCE(t.level, g.level)`): the frontend's tournament card needs them.
 - `GET /api/home/calendar?from&to`: public tournaments with `event_date` in the range, parsed with `parseAgendaRange` (62 days at most). Each row is `card()` plus `live`, `player_count` and `signup { open, price, unit }`; `open` follows the same rule as the signup list (not finished, date today or later).
+
+### Panel de admin
+
+- `routes/admin.js` (all `requireAuth` + `requireAdmin`). Filters, sorts, segments and the activity feed live in `lib/adminPanel.js` (pure, tested); SQL fragments there are whitelisted and joined with `sql.query`.
+- `GET /overview`: totals, the "Para revisar" inbox (pending club requests and claims, `refund_failed` registrations, overdue settlements), live matches, plans by role (legacy `premium` counts as `combo`), online payments of the Argentina month and the latest activity. One `Promise.all` of five queries.
+- **Matches played** = `matches` without W.O. or draws + bracket and `bracket_plata` nodes with a winner and no W.O. (`BRACKET_PLAYED_PATH`, a jsonpath over the round keys) + confirmed friendlies. `/timeseries` groups them by Argentina day.
+- `GET /users` (filters `todos|plan|organizan|clubes|sin_verificar|admins`, sorts `recientes|actividad|torneos`, counts per filter), `GET /users/:id` (sheet with matches counted like the profile through `playedRowsQueries` + `sumPlayed`, shared with `/me/summary`), `POST /users/:id/extend-plan` (courtesies only).
+- `GET /tournaments` (statuses `todos|vivo|en_curso|inscripcion|sin_arrancar|finalizados`, `format`, sorts `fecha|creado|partidos`) and `GET /clubs` (filters `todos|con_dueno|sin_dueno|reservas|mercado_pago|sin_ubicacion`). List and counts run in parallel.
+- The deleted-account ghost (`ANON_ID`) never shows in lists, counts or recipients.
+- Broadcast: `target` `all|plan|role|user` (`plans`, `roles`, `user_ids`, up to 200 people); old `free`/`premium` bodies still map. Recipients always have a verified email. `POST /broadcast/estimate` counts them, `POST /broadcast/test` sends only to the admin and leaves no history. The broadcast row and every notification go in one statement (CTE + `unnest`); `notifications.broadcast_id` lets `GET /broadcasts` return `read` (null for older ones).
+- `users.last_seen_at` is set in `saveRefreshToken` (login, Google and refresh) and in `GET /auth/me`, inside statements that already ran: no extra round trip. It never goes into the session.
+- `admin_actions` records grant, extend, revoke, gender, username and delete, with the target and a small `detail`. The sheet shows the last 10.
+- `/me/summary` adds `admin_pending` only for admins, with the same four counts as the inbox.
+- `PATCH /clubs/requests/:id` takes an optional `rejection_reason` (in the notification too); `GET /clubs/requests` returns it, the club's current location and a `similar_club` for new ones.
 
 ### HTTP behavior
 
