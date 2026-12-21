@@ -1078,3 +1078,15 @@ CREATE TABLE IF NOT EXISTS admin_actions (
 );
 CREATE INDEX IF NOT EXISTS idx_admin_actions_target ON admin_actions(target_user_id, created_at DESC);
 ALTER TABLE club_requests ADD COLUMN IF NOT EXISTS rejection_reason TEXT;
+
+
+-- Clubes base: provincia, partido y localidad de Georef, revisión de la ubicación y reclamo junto al alta.
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS province_id         TEXT;
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS province            TEXT;
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS department          TEXT;
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS locality            TEXT;
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS location_review     BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS location_checked_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS idx_clubs_province_locality ON clubs(province_id, locality);
+CREATE INDEX IF NOT EXISTS idx_clubs_location_review ON clubs(id) WHERE location_review;
+ALTER TABLE club_requests ADD COLUMN IF NOT EXISTS owner_claim JSONB;

@@ -80,3 +80,16 @@ test('recentFeed mezcla, ordena y recorta', () => {
   assert.deepEqual(feed.map((i) => i.kind), ['tournament', 'club_claim', 'user']);
   assert.equal(feed[0].username, 'fabri');
 });
+
+test('lote de ubicaciones: descarta inválidos, repetidos y a medias', async () => {
+  const { parseLocationBatch } = await import('../src/lib/adminPanel.js');
+  const { parseClubLocation } = await import('../src/lib/clubLocation.js');
+  const ok = { province_id: '06', province: 'Buenos Aires', department: 'Merlo', locality: 'Merlo' };
+  const out = parseLocationBatch([
+    { id: 'a', ...ok }, { id: 'a', ...ok }, { id: 'b', province_id: '06', province: 'Buenos Aires' },
+    { id: 3, ...ok }, { id: 'c', ...ok, province_id: 'x' }, { id: 'd', ...ok, department: '' },
+  ], parseClubLocation);
+  assert.deepEqual(out.map((r) => r.id), ['a', 'd']);
+  assert.equal(out[1].department, null);
+  assert.deepEqual(parseLocationBatch(null, parseClubLocation), []);
+});

@@ -19,6 +19,9 @@ import { listOpenFriendlies } from './friendlies.js';
 import { CLUB_PLAN_ENABLED, plansWith } from '../lib/planCatalog.js';
 import { saveUserMp, exchangeCode, backWithResult } from '../lib/mpAccount.js';
 import { releasePendingLinks } from '../lib/registrationPayment.js';
+import { parseClubLocation, parseLocationFilter, hasLocation } from '../lib/clubLocation.js';
+import { sendClubDecisionMail } from '../lib/clubRequestMail.js';
+import { requestBody, parseOwnerClaim, claimPhotos, SIMILAR_CLUB_METERS, RELATIONSHIP_LABEL } from '../lib/clubRequest.js';
 
 const router = Router();
 
@@ -86,12 +89,15 @@ router.get('/', async (req, res, next) => {
     const pat   = q ? `%${q}%` : null;
 
     const stats = req.query.stats === '1';
+    const place = parseLocationFilter(req.query);
     const [clubs, extra] = await Promise.all([
       sql`
         SELECT id, name, photo_url, social_links, contact_phone, contact_whatsapp,
-        location_name, lat, lon, courts, schedule, created_at
+        location_name, lat, lon, courts, schedule, created_at, province_id, province, locality
         FROM clubs
-        WHERE ${pat}::text IS NULL OR name ILIKE ${pat} OR location_name ILIKE ${pat}
+        WHERE (${pat}::text IS NULL OR name ILIKE ${pat} OR location_name ILIKE ${pat} OR locality ILIKE ${pat})
+          AND (${place.province_id}::text IS NULL OR province_id = ${place.province_id}::text)
+          AND (${place.locality}::text IS NULL OR locality = ${place.locality}::text)
         ORDER BY name ASC
         LIMIT ${limit}
       `,
@@ -110,14 +116,22 @@ router.get('/requests', requireAuth, requireAdmin, async (req, res, next) => {
     const rows = await sql`
       SELECT
         r.id, r.name, r.proposed_data, r.previous_data, r.status, r.created_at, r.reviewed_at,
-        r.created_club_id, r.club_id, cl.name AS club_name, r.rejection_reason,
-        (SELECT json_build_object('id', c2.id, 'name', c2.name) FROM clubs c2
+        r.created_club_id, r.club_id, cl.name AS club_name, r.rejection_reason, r.owner_claim,
+        (SELECT json_build_object('id', c2.id, 'name', c2.name, 'distance_m', d.meters) FROM clubs c2
+         CROSS JOIN LATERAL (SELECT CASE WHEN c2.lat IS NULL OR (r.proposed_data->>'lat') IS NULL THEN NULL
+           ELSE ROUND(6371000 * acos(LEAST(1,
+             cos(radians((r.proposed_data->>'lat')::float8)) * cos(radians(c2.lat)) *
+             cos(radians(c2.lon) - radians((r.proposed_data->>'lon')::float8)) +
+             sin(radians((r.proposed_data->>'lat')::float8)) * sin(radians(c2.lat)))))::int END AS meters) d
          WHERE r.club_id IS NULL AND r.status = 'pending' AND c2.id IS DISTINCT FROM r.created_club_id
-           AND (c2.name ILIKE '%' || r.name || '%' OR r.name ILIKE '%' || c2.name || '%')
+           AND (c2.name ILIKE '%' || r.name || '%' OR r.name ILIKE '%' || c2.name || '%' OR d.meters <= ${SIMILAR_CLUB_METERS})
+         ORDER BY d.meters ASC NULLS LAST
          LIMIT 1) AS similar_club,
         CASE WHEN cl.id IS NOT NULL THEN jsonb_build_object(
           'name',             cl.name,
           'location_name',    cl.location_name,
+          'province',         cl.province,
+          'locality',         cl.locality,
           'contact_phone',    cl.contact_phone,
           'contact_whatsapp', cl.contact_whatsapp,
           'courts',           cl.courts,
@@ -140,30 +154,54 @@ router.get('/requests', requireAuth, requireAdmin, async (req, res, next) => {
 
 // ── POST /api/clubs/requests ─────────────────────────────────────────────────
 // Un usuario logueado solicita el alta de un club que no encuentra.
-router.post('/requests', requireAuth, async (req, res, next) => {
+router.post('/requests', requireAuth, uploadClubClaimPhotos, async (req, res, next) => {
   try {
-    const name = req.body?.name?.trim();
+    const body = requestBody(req.body);
+    const name = typeof body.name === 'string' ? body.name.trim() : '';
     if (!name)             return res.status(400).json({ error: 'El nombre del club es requerido' });
     if (name.length < 2)   return res.status(400).json({ error: 'El nombre del club debe tener más de 2 caracteres' });
     if (name.length > 80)  return res.status(400).json({ error: 'El nombre del club no puede superar los 80 caracteres' });
 
     const sql = getDb();
-    const clubId = req.body?.club_id ?? null;
+    const clubId = body.club_id ?? null;
+    const loc = parseClubLocation(body);
+    if (loc.error) return res.status(400).json({ error: loc.error });
+    if (!clubId) {
+      if (!Number.isFinite(Number(body.lat)) || !Number.isFinite(Number(body.lon)) || body.lat == null || body.lon == null)
+        return res.status(400).json({ error: 'Marcá la ubicación del club en el mapa' });
+      if (!hasLocation(loc.fields)) return res.status(400).json({ error: 'Elegí la provincia y la localidad del club' });
+    }
+    const owner = clubId ? { claim: null } : parseOwnerClaim(body);
+    if (owner.error) return res.status(400).json({ error: owner.error });
+    const photos = owner.claim ? claimPhotos(req.files) : null;
+    if (owner.claim && !photos)
+      return res.status(400).json({ error: 'Subí las 3 fotos: el frente del club, algo que te vincule y una red del club' });
     let previous = null;
     if (clubId) {
       const [existing] = await sql`
-        SELECT name, location_name, contact_phone, contact_whatsapp, courts, social_links, schedule
+        SELECT name, location_name, province, locality, contact_phone, contact_whatsapp, courts, social_links, schedule
         FROM clubs WHERE id = ${clubId}
       `;
       if (!existing) return res.status(404).json({ error: 'Club no encontrado' });
       previous = existing;
     }
-    const proposed = clubFields(req.body);
+    const proposed = { ...clubFields(body), ...loc.fields };
+    const requestId = uid();
+    let ownerClaim = null;
+    if (owner.claim) {
+      const folder = `padeliando/club-requests/${requestId}`;
+      const [frontUp, proofUp, socialUp] = await Promise.all([
+        uploadBuffer(photos.front.buffer,  { folder }),
+        uploadBuffer(photos.proof.buffer,  { folder }),
+        uploadBuffer(photos.social.buffer, { folder }),
+      ]);
+      ownerClaim = { ...owner.claim, photo_front_url: frontUp.secure_url, photo_proof_url: proofUp.secure_url, photo_social_url: socialUp.secure_url };
+    }
     const [request] = await sql`
-      INSERT INTO club_requests (id, requested_by, name, proposed_data, club_id, previous_data)
-      VALUES (${uid()}, ${req.user.id}, ${name}, ${JSON.stringify(proposed)}::jsonb, ${clubId},
-              ${previous ? JSON.stringify(previous) : null}::jsonb)
-      RETURNING id, name, proposed_data, status, created_at, club_id
+      INSERT INTO club_requests (id, requested_by, name, proposed_data, club_id, previous_data, owner_claim)
+      VALUES (${requestId}, ${req.user.id}, ${name}, ${JSON.stringify(proposed)}::jsonb, ${clubId},
+              ${previous ? JSON.stringify(previous) : null}::jsonb, ${ownerClaim ? JSON.stringify(ownerClaim) : null}::jsonb)
+      RETURNING id, name, proposed_data, status, created_at, club_id, (owner_claim IS NOT NULL) AS with_claim
     `;
 
     // Notificar a los admins (best-effort: no romper la solicitud si falla).
@@ -171,7 +209,7 @@ router.post('/requests', requireAuth, async (req, res, next) => {
       const admins = await sql`SELECT id FROM users WHERE role = 'admin'`;
       const body = clubId
         ? `solicitó cambios para el club "${name}"`
-        : `solicitó agregar el club "${name}"`;
+        : `solicitó agregar el club "${name}"${ownerClaim ? ' y reclamó ser el dueño' : ''}`;
       for (const admin of admins) {
         if (admin.id === req.user.id) continue;
         await sql`
@@ -221,12 +259,21 @@ router.patch('/requests/:id', requireAuth, requireAdmin, async (req, res, next) 
       } catch (notifyErr) {
         console.error('No se pudo notificar el rechazo de la solicitud de club:', notifyErr.message);
       }
+      if (!request.club_id) {
+        sendClubDecisionMail(sql, { userId: request.requested_by, kind: 'rejected', reason, clubName: request.name })
+          .catch((e) => console.error('mail de solicitud de club:', e.message));
+      }
 
       return res.json(updated);
     }
 
     // approve → aplicar los datos propuestos
     const f = clubFields(request.proposed_data ?? {});
+    const proposedLoc = parseClubLocation(request.proposed_data ?? {});
+    const ovLoc = parseClubLocation(req.body ?? {});
+    if (ovLoc.error) return res.status(400).json({ error: ovLoc.error });
+    const loc = hasLocation(ovLoc.fields) ? ovLoc.fields : (proposedLoc.fields ?? ovLoc.fields);
+    const assignOwner = Boolean(request.owner_claim) && req.body?.assign_owner === true;
 
     // Override de ubicación: si el admin reubicó el pin al aprobar, pisa lat/lon
     // (y la dirección) de la solicitud con las coordenadas verificadas.
@@ -252,7 +299,13 @@ router.patch('/requests/:id', requireAuth, requireAdmin, async (req, res, next) 
           lon              = ${f.lon},
           courts           = ${f.courts},
           slot_minutes     = ${f.slot_minutes},
-          schedule         = ${JSON.stringify(f.schedule)}::jsonb
+          schedule         = ${JSON.stringify(f.schedule)}::jsonb,
+          province_id      = COALESCE(${loc.province_id}, province_id),
+          province         = COALESCE(${loc.province}, province),
+          department       = CASE WHEN ${loc.province_id}::text IS NULL THEN department ELSE ${loc.department} END,
+          locality         = COALESCE(${loc.locality}, locality),
+          location_review  = CASE WHEN ${loc.province_id}::text IS NULL THEN location_review ELSE false END,
+          location_checked_at = CASE WHEN ${loc.province_id}::text IS NULL THEN location_checked_at ELSE NOW() END
         WHERE id = ${request.club_id}
         RETURNING id, name, photo_url, social_links, contact_phone, contact_whatsapp,
         location_name, lat, lon, courts, slot_minutes, schedule, created_at
@@ -263,15 +316,36 @@ router.patch('/requests/:id', requireAuth, requireAdmin, async (req, res, next) 
       [club] = await sql`
         INSERT INTO clubs (
           id, name, social_links, contact_phone, contact_whatsapp,
-          location_name, lat, lon, courts, schedule, slot_minutes
+          location_name, lat, lon, courts, schedule, slot_minutes,
+          province_id, province, department, locality, location_checked_at, owner_id
         ) VALUES (
           ${uid()}, ${request.name},
           ${JSON.stringify(f.social_links)}::jsonb, ${f.contact_phone}, ${f.contact_whatsapp},
-          ${f.location_name}, ${f.lat}, ${f.lon}, ${f.courts}, ${JSON.stringify(f.schedule)}::jsonb, ${f.slot_minutes}
+          ${f.location_name}, ${f.lat}, ${f.lon}, ${f.courts}, ${JSON.stringify(f.schedule)}::jsonb, ${f.slot_minutes},
+          ${loc.province_id}, ${loc.province}, ${loc.department}, ${loc.locality},
+          CASE WHEN ${loc.province_id}::text IS NULL THEN NULL ELSE NOW() END,
+          ${assignOwner ? request.requested_by : null}
         )
         RETURNING id, name, photo_url, social_links, contact_phone, contact_whatsapp,
-        location_name, lat, lon, courts, slot_minutes, schedule, created_at
+        location_name, lat, lon, courts, slot_minutes, schedule, created_at, province, locality, owner_id
       `;
+      if (request.owner_claim) {
+        const c = request.owner_claim;
+        const [requester] = await sql`SELECT name FROM users WHERE id = ${request.requested_by}`;
+        await sql`
+          INSERT INTO club_claims (
+            id, club_id, requested_by, full_name, phone, relationship, note,
+            photo_front_url, photo_proof_url, photo_social_url,
+            status, rejection_reason, reviewed_by, reviewed_at
+          ) VALUES (
+            ${uid()}, ${club.id}, ${request.requested_by}, ${requester?.name ?? request.name}, ${c.phone},
+            ${RELATIONSHIP_LABEL[c.relationship] ?? c.relationship}, ${c.note ?? null},
+            ${c.photo_front_url}, ${c.photo_proof_url}, ${c.photo_social_url},
+            ${assignOwner ? 'approved' : 'rejected'}, ${assignOwner ? null : 'Se aprobó el club sin dueño'},
+            ${req.user.id}, NOW()
+          )
+        `;
+      }
       // Backfill: categorías y torneos que esperaban este club quedan vinculados.
       await sql`
         UPDATE groups SET club_id = ${club.id}, pending_club_request_id = NULL
@@ -293,13 +367,22 @@ router.patch('/requests/:id', requireAuth, requireAdmin, async (req, res, next) 
     try {
       const body = request.club_id
         ? `Tus cambios para "${club.name}" fueron aprobados`
-        : `Tu club "${club.name}" fue aprobado y ya está en Padeleando`;
+        : assignOwner
+          ? `Tu club "${club.name}" fue aprobado y ya figurás como dueño`
+          : request.owner_claim
+            ? `Tu club "${club.name}" ya está en Padeleando. No pudimos verificar que seas el dueño: escribinos si querés reclamarlo de nuevo`
+            : `Tu club "${club.name}" fue aprobado y ya está en Padeleando`;
       await sql`
         INSERT INTO notifications (id, user_id, type, actor_id, entity_id, body)
         VALUES (${uid()}, ${request.requested_by}, 'club_request', ${req.user.id}, ${request.id}, ${body})
       `;
     } catch (notifyErr) {
       console.error('No se pudo notificar la aprobación de la solicitud de club:', notifyErr.message);
+    }
+    if (!request.club_id) {
+      const kind = assignOwner ? 'owner' : request.owner_claim ? 'unclaimed' : 'approved';
+      sendClubDecisionMail(sql, { userId: request.requested_by, kind, clubName: club.name, clubId: club.id })
+        .catch((e) => console.error('mail de solicitud de club:', e.message));
     }
 
     res.json({ status: 'approved', club });
@@ -400,7 +483,7 @@ router.get('/nearby', async (req, res, next) => {
     const sql = getDb();
     const stats = req.query.stats === '1';
     const [clubs, extra] = await Promise.all([sql`
-      SELECT c.id, c.name, c.photo_url, c.location_name, c.lat, c.lon, c.courts,
+      SELECT c.id, c.name, c.photo_url, c.location_name, c.lat, c.lon, c.courts, c.province, c.locality,
              ROUND(
                (6371 * acos(
                  LEAST(1, cos(radians(${lat})) * cos(radians(c.lat)) *
@@ -444,6 +527,7 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
         c.contact_phone, c.contact_whatsapp,
         c.location_name, c.lat, c.lon, c.courts, c.slot_minutes, c.schedule, c.created_at,
         c.amenities, c.amenities_other, c.contact_email,
+        c.province_id, c.province, c.department, c.locality,
         (c.owner_id IS NOT NULL)          AS has_owner,
         COALESCE(c.owner_id = ${viewerId}, false) AS is_owner,
         c.owner_visible,
@@ -709,17 +793,23 @@ router.post('/', requireAuth, requireAdmin, async (req, res, next) => {
 
     const sql = getDb();
     const f = clubFields(req.body);
+    const loc = parseClubLocation(req.body);
+    if (loc.error) return res.status(400).json({ error: loc.error });
+    const l = loc.fields;
     const [club] = await sql`
       INSERT INTO clubs (
         id, name, social_links, contact_phone, contact_whatsapp,
-        location_name, lat, lon, courts, schedule, slot_minutes
+        location_name, lat, lon, courts, schedule, slot_minutes,
+        province_id, province, department, locality, location_checked_at
       ) VALUES (
         ${uid()}, ${name},
         ${JSON.stringify(f.social_links)}::jsonb, ${f.contact_phone}, ${f.contact_whatsapp},
-        ${f.location_name}, ${f.lat}, ${f.lon}, ${f.courts}, ${JSON.stringify(f.schedule)}::jsonb, ${f.slot_minutes}
+        ${f.location_name}, ${f.lat}, ${f.lon}, ${f.courts}, ${JSON.stringify(f.schedule)}::jsonb, ${f.slot_minutes},
+        ${l.province_id}, ${l.province}, ${l.department}, ${l.locality},
+        CASE WHEN ${l.province_id}::text IS NULL THEN NULL ELSE NOW() END
       )
       RETURNING id, name, photo_url, social_links, contact_phone, contact_whatsapp,
-      location_name, lat, lon, courts, schedule, slot_minutes, created_at
+      location_name, lat, lon, courts, schedule, slot_minutes, created_at, province_id, province, department, locality
     `;
     res.status(201).json(club);
   } catch (err) { next(err); }
@@ -750,9 +840,12 @@ router.put('/:id', requireAuth, requireClubManage, async (req, res, next) => {
     const extras = parseClubExtras(req.body);
     if (extras.error) return res.status(400).json({ error: extras.error });
     const x = extras.fields;
+    const locParsed = parseClubLocation(req.body);
+    if (locParsed.error) return res.status(400).json({ error: locParsed.error });
+    const sentLoc = hasLocation(locParsed.fields) ? locParsed.fields : null;
 
     const [current] = await sql`
-      SELECT name, location_name, lat, lon FROM clubs WHERE id = ${req.params.id}
+      SELECT name, location_name, lat, lon, province_id, locality FROM clubs WHERE id = ${req.params.id}
     `;
     if (!current) return res.status(404).json({ error: 'Club no encontrado' });
 
@@ -760,8 +853,10 @@ router.put('/:id', requireAuth, requireClubManage, async (req, res, next) => {
       (name !== undefined && name !== current.name) ||
       f.location_name !== current.location_name ||
       f.lat !== current.lat ||
-      f.lon !== current.lon
+      f.lon !== current.lon ||
+      (sentLoc && (sentLoc.province_id !== current.province_id || sentLoc.locality !== current.locality))
     );
+    const adminLoc = isAdmin && sentLoc;
 
     const [club] = await sql`
       UPDATE clubs SET
@@ -778,11 +873,17 @@ router.put('/:id', requireAuth, requireClubManage, async (req, res, next) => {
         owner_visible    = COALESCE(${ownerVisible}::boolean, owner_visible),
         amenities        = CASE WHEN ${'amenities' in x}::boolean THEN ${x.amenities ?? []}::text[] ELSE amenities END,
         amenities_other  = CASE WHEN ${'amenities_other' in x}::boolean THEN ${x.amenities_other ?? null} ELSE amenities_other END,
-        contact_email    = CASE WHEN ${'contact_email' in x}::boolean THEN ${x.contact_email ?? null} ELSE contact_email END
+        contact_email    = CASE WHEN ${'contact_email' in x}::boolean THEN ${x.contact_email ?? null} ELSE contact_email END,
+        province_id      = CASE WHEN ${!!adminLoc}::boolean THEN ${sentLoc?.province_id ?? null} ELSE province_id END,
+        province         = CASE WHEN ${!!adminLoc}::boolean THEN ${sentLoc?.province ?? null} ELSE province END,
+        department       = CASE WHEN ${!!adminLoc}::boolean THEN ${sentLoc?.department ?? null} ELSE department END,
+        locality         = CASE WHEN ${!!adminLoc}::boolean THEN ${sentLoc?.locality ?? null} ELSE locality END,
+        location_review  = CASE WHEN ${!!adminLoc}::boolean THEN false ELSE location_review END,
+        location_checked_at = CASE WHEN ${!!adminLoc}::boolean THEN NOW() ELSE location_checked_at END
       WHERE id = ${req.params.id}
       RETURNING id, name, photo_url, header_url, social_links, contact_phone, contact_whatsapp,
       location_name, lat, lon, courts, slot_minutes, schedule, owner_visible, created_at,
-      amenities, amenities_other, contact_email
+      amenities, amenities_other, contact_email, province_id, province, department, locality
     `;
 
     let pendingIdentityRequestId = null;
@@ -798,6 +899,7 @@ router.put('/:id', requireAuth, requireClubManage, async (req, res, next) => {
         lon:              f.lon,
         courts:           club.courts,
         slot_minutes:     club.slot_minutes,
+        ...(sentLoc ?? {}),
       };
       const previous = {
         name:             current.name,

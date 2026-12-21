@@ -4,6 +4,7 @@ import { requireAuth, optionalAuth } from '../middleware/auth.js';
 import { bracketStatsByUser, addFriendlyStatsByUser } from '../lib/profileStats.js';
 import { bracketCompanions, mergeCompanions, SUGGESTED_LIMIT } from '../lib/padeleros.js';
 import { ANON_ID } from '../lib/deleteUser.js';
+import { parseLocationFilter } from '../lib/clubLocation.js';
 
 const router = Router();
 
@@ -29,7 +30,7 @@ const SUGGESTED_CTE = `
     LIMIT ${SUGGESTED_LIMIT}
   )`;
 
-function organizersQuery(sql, { me, lat, lon, limit }) {
+function organizersQuery(sql, { me, lat, lon, limit, place = { province_id: null, locality: null } }) {
   const near = lat != null && lon != null;
   return sql`
     SELECT u.id, u.name, u.username, u.avatar_url,
@@ -48,6 +49,8 @@ function organizersQuery(sql, { me, lat, lon, limit }) {
       AND COALESCE(t.event_date, t.created_at::date) >= CURRENT_DATE - ${ACTIVE_DAYS}::int
     LEFT JOIN clubs c ON c.id = COALESCE(t.club_id, g.club_id)
     WHERE g.is_public AND u.id <> ${ANON_ID} AND u.id IS DISTINCT FROM ${me}::text
+      AND (${place.province_id}::text IS NULL OR c.province_id = ${place.province_id}::text)
+      AND (${place.locality}::text IS NULL OR c.locality = ${place.locality}::text)
     GROUP BY u.id, u.name, u.username, u.avatar_url
     ORDER BY distance_km ASC NULLS LAST, last_day DESC, u.id
     LIMIT ${limit}
@@ -186,7 +189,8 @@ router.get('/organizers', optionalAuth, async (req, res, next) => {
     const sql = getDb();
     const lat = parseCoord(req.query.lat, 90);
     const lon = parseCoord(req.query.lon, 180);
-    const rows = await organizersQuery(sql, { me: req.user?.id ?? null, lat, lon: lat == null ? null : lon, limit: ORGANIZERS_LIMIT });
+    const place = parseLocationFilter(req.query);
+    const rows = await organizersQuery(sql, { me: req.user?.id ?? null, lat, lon: lat == null ? null : lon, limit: ORGANIZERS_LIMIT, place });
     res.json(rows.map((r) => ({ ...r, distance_km: r.distance_km == null ? null : Number(r.distance_km) })));
   } catch (err) { next(err); }
 });
