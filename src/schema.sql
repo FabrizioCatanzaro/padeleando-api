@@ -397,7 +397,7 @@ ALTER TABLE IF EXISTS notifications ADD CONSTRAINT notifications_type_check
                   'friendly_added','friendly_joined','friendly_left','friendly_removed','friendly_full',
                   'friendly_updated','friendly_proposal','friendly_confirmed','friendly_cancelled','friendly_reminder',
                   'registration_refund_failed','commission_due','club_tournament_signup','join_request_decided',
-                  'club_staff_invite','club_staff_joined'));
+                  'club_staff_invite','club_staff_joined','fixed_turn_created','fixed_turn_absence'));
 
 -- Broadcasts de admin: lista de destinatarios cuando target = 'user' (varios usuarios).
 -- La tabla vive en migration_admin_broadcasts.sql; el IF EXISTS evita fallar si aún no se creó.
@@ -1164,3 +1164,30 @@ ALTER TABLE bookings ADD COLUMN IF NOT EXISTS refund_error    TEXT;
 ALTER TABLE bookings ADD COLUMN IF NOT EXISTS balance_paid_at TIMESTAMPTZ;
 ALTER TABLE bookings ADD COLUMN IF NOT EXISTS balance_paid_by TEXT REFERENCES users(id) ON DELETE SET NULL;
 CREATE INDEX IF NOT EXISTS idx_bookings_hold ON bookings(club_id) WHERE status = 'awaiting_payment';
+
+-- Reservas v2 · turnos fijos semanales; las fechas se calculan, solo se guardan las excepciones
+CREATE TABLE IF NOT EXISTS club_fixed_turns (
+  id            TEXT PRIMARY KEY,
+  club_id       TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  court_id      TEXT NOT NULL REFERENCES club_courts(id) ON DELETE CASCADE,
+  weekday       SMALLINT NOT NULL CHECK (weekday BETWEEN 1 AND 7),
+  start_time    TIME NOT NULL,
+  slots         INT NOT NULL CHECK (slots BETWEEN 1 AND 8),
+  user_id       TEXT REFERENCES users(id) ON DELETE SET NULL,
+  guest_name    TEXT,
+  guest_contact TEXT,
+  starts_on     DATE NOT NULL,
+  ends_on       DATE,
+  created_by    TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_fixed_turns_club ON club_fixed_turns(club_id);
+CREATE INDEX IF NOT EXISTS idx_fixed_turns_user ON club_fixed_turns(user_id) WHERE user_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS club_fixed_turn_skips (
+  turn_id    TEXT NOT NULL REFERENCES club_fixed_turns(id) ON DELETE CASCADE,
+  date       DATE NOT NULL,
+  kind       TEXT NOT NULL CHECK (kind IN ('salteada', 'aviso', 'liberada')),
+  created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (turn_id, date)
+);

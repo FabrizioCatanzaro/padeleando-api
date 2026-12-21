@@ -23,6 +23,8 @@ import { parseClubLocation, parseLocationFilter, hasLocation } from '../lib/club
 import { STAFF_PERMS } from '../lib/clubStaff.js';
 import { payConfig, payOptions, bookingPlan, cancelUntil, refundOnCancel, parsePayConfig } from '../lib/bookingPolicy.js';
 import { createBookingCheckout, holdUntilFrom, expireHolds, refundBooking } from '../lib/bookingPayment.js';
+import { fixedRows, fixedConflict } from '../lib/fixedTurns.js';
+import { loadFixedTurns } from './fixedTurns.js';
 import { bookingPrice, isDark, parseBands, parseLightFee, parseNoLightFrom } from '../lib/bookingPrice.js';
 import { sendClubDecisionMail } from '../lib/clubRequestMail.js';
 import { requestBody, parseOwnerClaim, claimPhotos, SIMILAR_CLUB_METERS, RELATIONSHIP_LABEL } from '../lib/clubRequest.js';
@@ -1519,15 +1521,15 @@ router.get('/:id/bookings', optionalAuth, async (req, res, next) => {
     const from = isValidDateStr(req.query.from) ? req.query.from : todayStr();
     const to   = isValidDateStr(req.query.to)   ? req.query.to   : addDaysStr(todayStr(), DEFAULT_BOOKING_HORIZON - 1);
     const sql = getDb();
-    // status distingue "confirmed" (bloquea) de "pending" (aviso de demanda)
-    const bookings = await sql`
+    // status distingue "confirmed" (bloquea) de "pending" (aviso de demanda); los turnos fijos van como filas virtuales
+    const [bookings, fixed] = await Promise.all([sql`
       SELECT group_id, court_id, date, start_time, duration_minutes,
              CASE WHEN status = 'awaiting_payment' THEN 'confirmed' ELSE status END AS status
       FROM bookings
       WHERE club_id = ${req.params.id} AND date >= ${from} AND date <= ${to}
         AND (status IN ('pending', 'confirmed') OR (status = 'awaiting_payment' AND hold_until > NOW() - INTERVAL '1 minute'))
-    `;
-    res.json(bookings);
+    `, loadFixedTurns(sql, req.params.id, from, to)]);
+    res.json([...bookings, ...fixedRows(fixed.turns, fixed.skips, from, to)]);
   } catch (err) { next(err); }
 });
 
@@ -1736,12 +1738,14 @@ router.post('/:id/bookings', optionalAuth, async (req, res, next) => {
     let price = null;
     let totalPrice = null;
     if (req.body?.court_id) {
-      const [[court], bands] = await Promise.all([
+      const [[court], bands, fixed] = await Promise.all([
         sql`SELECT id, name, price_30, price_60, no_light_from FROM club_courts WHERE id = ${req.body.court_id} AND club_id = ${req.params.id} AND active = true`,
         bandsQuery(sql, req.params.id),
+        loadFixedTurns(sql, req.params.id, items[0].date, items[items.length - 1].date),
       ]);
       if (!court) return res.status(400).json({ error: 'Cancha no válida' });
       if (items.some((it) => isDark(court, it.start_time))) return res.status(400).json({ error: 'La cancha no tiene luz en ese horario' });
+      if (fixedConflict(fixed.turns, fixed.skips, court.id, items)) return res.status(409).json({ error: 'Ese horario es de un turno fijo.' });
       court_id = court.id;
       court_name = court.name;
       ({ totalPrice, price } = groupPrice(court, bands, items));
@@ -1830,11 +1834,13 @@ router.post('/:id/bookings/manual', requireAuth, requireClubBookingManage, async
     let court_id = null;
     let price = null;
     if (req.body?.court_id) {
-      const [[court], bands] = await Promise.all([
+      const [[court], bands, fixed] = await Promise.all([
         sql`SELECT id, price_30, price_60 FROM club_courts WHERE id = ${req.body.court_id} AND club_id = ${req.params.id} AND active = true`,
         bandsQuery(sql, req.params.id),
+        loadFixedTurns(sql, req.params.id, items[0].date, items[items.length - 1].date),
       ]);
       if (!court) return res.status(400).json({ error: 'Cancha no válida' });
+      if (fixedConflict(fixed.turns, fixed.skips, court.id, items)) return res.status(409).json({ error: 'Ese horario es de un turno fijo. Salteá esa fecha desde Turnos fijos.' });
       court_id = court.id;
       ({ price } = groupPrice(court, bands, items));
     }

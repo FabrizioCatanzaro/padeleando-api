@@ -21,6 +21,7 @@ import joinRequestsRouter   from './routes/join-requests.js';
 import registrationsRouter from './routes/registrations.js';
 import collaboratorsRouter  from './routes/collaborators.js';
 import clubStaffRouter from './routes/clubStaff.js';
+import fixedTurnsRouter from './routes/fixedTurns.js';
 import subscriptionsRouter  from './routes/subscriptions.js';
 import photosRouter         from './routes/photos.js';
 import adminRouter          from './routes/admin.js';
@@ -119,7 +120,7 @@ const NEVER_STORE = [
 // Gestión de reservas del dueño y Mercado Pago Connect: nunca en caché
 // compartida -- son GET pero devuelven datos por-usuario (o hacen un redirect
 // con efectos), y sin esto el prefijo público de /api/clubs los agarraría.
-const NEVER_STORE_PATTERNS = [/^\/api\/clubs\/[^/]+\/staff/, /\/bookings\/manage$/, /\/bookings\/occupancy$/, /\/mercadopago\/(connect|callback)$/, /\/players\/[^/]+\/ficha$/];
+const NEVER_STORE_PATTERNS = [/^\/api\/clubs\/[^/]+\/staff/, /^\/api\/clubs\/[^/]+\/fixed-turns/, /^\/api\/bookings\/fixed/, /\/bookings\/manage$/, /\/bookings\/occupancy$/, /\/mercadopago\/(connect|callback)$/, /\/players\/[^/]+\/ficha$/];
 
 // Respuestas que dependen de quién mira: private, no-cache (nearby queda público)
 const VIEWER_DEPENDENT_PATTERNS = [
@@ -168,6 +169,7 @@ app.use('/api/me',            meRouter);
 app.use('/api/padeleros',     padelerosRouter);
 // Rutas de co-organizadores y transferencia (paths absolutos: /groups/:id/..., /invites/...)
 app.use('/api',               clubStaffRouter);
+app.use('/api',               fixedTurnsRouter);
 app.use('/api',               collaboratorsRouter);
 
 app.get('/health', (_req, res) => res.json({ ok: true }));
