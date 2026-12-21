@@ -1335,3 +1335,9 @@ CREATE TABLE IF NOT EXISTS club_sale_items (
 );
 CREATE INDEX IF NOT EXISTS idx_club_sale_items_sale ON club_sale_items(sale_id);
 CREATE INDEX IF NOT EXISTS idx_club_sale_items_product ON club_sale_items(product_id) WHERE product_id IS NOT NULL;
+
+-- Etapa C · cobros encolados sin conexión: el id del celular evita duplicarlos al reintentar
+ALTER TABLE club_sales ADD COLUMN IF NOT EXISTS client_id TEXT;
+ALTER TABLE club_cash_movements ADD COLUMN IF NOT EXISTS client_id TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_club_sales_client ON club_sales(club_id, client_id) WHERE client_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_cash_movements_client ON club_cash_movements(club_id, client_id) WHERE client_id IS NOT NULL;

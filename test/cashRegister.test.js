@@ -39,3 +39,16 @@ test('closeSummary: diferencias, fondo y retiro', () => {
   assert.match(closeSummary({ ...base, counted: { cash: 10000, tr: 96000, deb: 0 }, nextFloat: 20000, note: 'x' }).error, /fondo/);
   assert.equal(closeSummary({ expected: { cash: 100 }, methodIds: ['cash'], cashMethodId: 'cash', counted: { cash: 100 } }).note, null);
 });
+
+test('parseClientId y parseQueuedAt', async () => {
+  const { parseClientId, parseQueuedAt } = await import('../src/lib/cashRegister.js');
+  assert.equal(parseClientId('q-lx3k9-ab12'), 'q-lx3k9-ab12');
+  assert.equal(parseClientId('x'), null);
+  assert.equal(parseClientId('con espacios y más'), null);
+  const now = Date.parse('2026-12-21T23:00:00Z');
+  assert.equal(parseQueuedAt('2026-12-21T22:00:00Z', now), '2026-12-21T22:00:00.000Z');
+  assert.equal(parseQueuedAt('2026-12-20T22:00:00Z', now), null);
+  assert.equal(parseQueuedAt('2026-12-21T23:30:00Z', now), null);
+  assert.equal(parseQueuedAt('2026-12-21T23:00:30Z', now), '2026-12-21T23:00:00.000Z');
+  assert.equal(parseQueuedAt(123, now), null);
+});

@@ -3,7 +3,7 @@ import { getDb, withTransaction } from '../db.js';
 import { uid } from '../uid.js';
 import { requireAuth } from '../middleware/auth.js';
 import { requireClubCash } from '../middleware/access.js';
-import { parseOpen, parseMovement, expectedByMethod, closeSummary } from '../lib/cashRegister.js';
+import { parseOpen, parseMovement, expectedByMethod, closeSummary, parseClientId, parseQueuedAt } from '../lib/cashRegister.js';
 import { loadShop } from './clubShop.js';
 import { parseSale } from '../lib/clubSales.js';
 
@@ -106,14 +106,22 @@ router.post('/clubs/:id/cash/movements', requireAuth, requireClubCash, async (re
     const methods = await sql`SELECT id FROM club_payment_methods WHERE club_id = ${clubId} AND active`;
     const { movement: m, error } = parseMovement(req.body, { methodIds: methods.map((x) => x.id) });
     if (error) return res.status(400).json({ error });
+    const clientId = parseClientId(req.body?.client_id);
+    const queuedAt = parseQueuedAt(req.body?.queued_at);
     const [row] = await sql`
-      INSERT INTO club_cash_movements (id, club_id, session_id, kind, method_id, amount, reason, note, created_by)
-      SELECT ${uid()}, ${clubId}, s.id, ${m.kind}, ${m.method_id}, ${m.amount}, ${m.reason}, ${m.note}, ${req.user.id}
+      INSERT INTO club_cash_movements (id, club_id, session_id, kind, method_id, amount, reason, note, created_by, client_id, created_at)
+      SELECT ${uid()}, ${clubId}, s.id, ${m.kind}, ${m.method_id}, ${m.amount}, ${m.reason}, ${m.note}, ${req.user.id}, ${clientId},
+             GREATEST(s.opened_at, COALESCE(${queuedAt}::timestamptz, NOW()))
       FROM club_cash_sessions s
       WHERE s.id = ${req.body?.session_id ?? null} AND s.club_id = ${clubId} AND s.closed_at IS NULL
+      ON CONFLICT (club_id, client_id) WHERE client_id IS NOT NULL DO NOTHING
       RETURNING id
     `;
-    if (!row) return res.status(409).json({ error: 'La caja está cerrada' });
+    if (!row) {
+      const [dup] = clientId ? await sql`SELECT 1 FROM club_cash_movements WHERE club_id = ${clubId} AND client_id = ${clientId}` : [];
+      if (!dup) return res.status(409).json({ error: 'La caja está cerrada' });
+      return res.json({ ...(await loadCash(sql, clubId)), duplicate: true });
+    }
     res.status(201).json(await loadCash(sql, clubId));
   } catch (err) { next(err); }
 });
@@ -157,12 +165,16 @@ router.post('/clubs/:id/cash/sales', requireAuth, requireClubCash, async (req, r
     const sql = getDb();
     const clubId = req.params.id;
     const sessionId = req.body?.session_id ?? null;
-    const [[session], products, extras, methods] = await Promise.all([
+    const clientId = parseClientId(req.body?.client_id);
+    const queuedAt = parseQueuedAt(req.body?.queued_at);
+    const [[session], products, extras, methods, [dup]] = await Promise.all([
       sql`SELECT id, register_id FROM club_cash_sessions WHERE id = ${sessionId} AND club_id = ${clubId} AND closed_at IS NULL`,
       sql`SELECT id, name, price, track_stock, register_ids, active FROM club_products WHERE club_id = ${clubId}`,
       sql`SELECT id, name, price FROM club_extras WHERE club_id = ${clubId} AND active`,
       sql`SELECT id FROM club_payment_methods WHERE club_id = ${clubId} AND active AND kind <> 'account'`,
+      clientId ? sql`SELECT id, total FROM club_sales WHERE club_id = ${clubId} AND client_id = ${clientId}` : [],
     ]);
+    if (dup) return res.json({ ...(await loadCash(sql, clubId)), sale: { id: dup.id, total: Number(dup.total) }, stock: [], duplicate: true });
     if (!session) return res.status(409).json({ error: 'La caja está cerrada' });
     const { sale, error, code, total } = parseSale(req.body, {
       products: new Map(products.map((p) => [p.id, p])), extras: new Map(extras.map((e) => [e.id, e])),
@@ -171,12 +183,16 @@ router.post('/clubs/:id/cash/sales', requireAuth, requireClubCash, async (req, r
     if (error) return res.status(code ? 409 : 400).json({ error, code, total });
 
     const saleId = uid();
-    const stock = await withTransaction(async (client) => {
-      const open = await client.query('SELECT 1 FROM club_cash_sessions WHERE id = $1 AND closed_at IS NULL FOR UPDATE', [session.id]);
+    let stock
+    try {
+    stock = await withTransaction(async (client) => {
+      const open = await client.query('SELECT opened_at FROM club_cash_sessions WHERE id = $1 AND closed_at IS NULL FOR UPDATE', [session.id]);
       if (!open.rowCount) return null;
-      await client.query(
-        'INSERT INTO club_sales (id, club_id, session_id, register_id, total, summary, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7)',
-        [saleId, clubId, session.id, session.register_id, sale.total, sale.summary, req.user.id],
+      const at = await client.query(
+        `INSERT INTO club_sales (id, club_id, session_id, register_id, total, summary, created_by, client_id, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, GREATEST($9::timestamptz, COALESCE($10::timestamptz, NOW())))
+         RETURNING created_at`,
+        [saleId, clubId, session.id, session.register_id, sale.total, sale.summary, req.user.id, clientId, open.rows[0].opened_at, queuedAt],
       );
       await client.query(
         `INSERT INTO club_sale_items (id, sale_id, club_id, product_id, name, unit_price, qty, extras, removals, note, line_total, unlisted, sort_order)
@@ -185,10 +201,10 @@ router.post('/clubs/:id/cash/sales', requireAuth, requireClubCash, async (req, r
         [saleId, clubId, JSON.stringify(sale.items.map((i, n) => ({ ...i, id: uid(), sort_order: n })))],
       );
       await client.query(
-        `INSERT INTO club_cash_movements (id, club_id, session_id, kind, method_id, amount, note, ref_type, ref_id, created_by)
-         SELECT x.id, $1, $2, 'sale', x.method_id, x.amount, $3, 'sale', $4, $5
+        `INSERT INTO club_cash_movements (id, club_id, session_id, kind, method_id, amount, note, ref_type, ref_id, created_by, created_at)
+         SELECT x.id, $1, $2, 'sale', x.method_id, x.amount, $3, 'sale', $4, $5, $7
          FROM jsonb_to_recordset($6::jsonb) AS x(id text, method_id text, amount numeric)`,
-        [clubId, session.id, sale.summary, saleId, req.user.id, JSON.stringify(sale.payments.map((p) => ({ ...p, id: uid() })))],
+        [clubId, session.id, sale.summary, saleId, req.user.id, JSON.stringify(sale.payments.map((p) => ({ ...p, id: uid() }))), at.rows[0].created_at],
       );
       if (!sale.stock.length) return [];
       const r = await client.query(
@@ -200,6 +216,10 @@ router.post('/clubs/:id/cash/sales', requireAuth, requireClubCash, async (req, r
       );
       return r.rows;
     });
+    } catch (err) {
+      if (err.code !== '23505' || !clientId) throw err;
+      return res.json({ ...(await loadCash(sql, clubId)), sale: { id: null, total: sale.total }, stock: [], duplicate: true });
+    }
     if (!stock) return res.status(409).json({ error: 'La caja se cerró mientras cobrabas' });
     res.status(201).json({ ...(await loadCash(sql, clubId)), sale: { id: saleId, total: sale.total }, stock });
   } catch (err) { next(err); }

@@ -56,3 +56,18 @@ export function closeSummary({ expected = {}, counted = {}, methodIds = [], cash
   const exp = Object.fromEntries(methodIds.map((id) => [id, expected[id] ?? 0]));
   return { expected: exp, counted: c, difference, next_float: next, withdrawn: cash - next, note: clean || null };
 }
+
+const MAX_QUEUE_AGE = 24 * 60 * 60 * 1000;
+
+/** Id que manda el navegador para que un reintento no duplique el cobro. */
+export function parseClientId(v) {
+  return typeof v === 'string' && /^[\w-]{8,40}$/.test(v) ? v : null;
+}
+
+/** Hora en que se cobró sin conexión: no futura ni de más de 24 h. */
+export function parseQueuedAt(v, now = Date.now()) {
+  if (typeof v !== 'string') return null;
+  const t = Date.parse(v);
+  if (Number.isNaN(t) || t > now + 60_000 || now - t > MAX_QUEUE_AGE) return null;
+  return new Date(Math.min(t, now)).toISOString();
+}
