@@ -400,6 +400,7 @@ Route sizes are uneven on purpose: `groups.js` (~1.2k lines) and `tournaments.js
 - **Kitchen** (`kitchenFlags` in `lib/courtTabs.js`): with `kitchen_orders`, a product of a category with `club_product_categories.kitchen`, or a product sin cargar sent with `kitchen: true`, starts `pending`. Counter sales do the same in `club_sale_items.kitchen`; the bar lists both, and a counter one reads "Mostrador · HH:MM". `DELETE .../items/:itemId` voids a line (never below what was paid, `canVoid`) and returns its stock. `POST /bar/kitchen/delivered` marks items delivered.
 - `POST /bar/tabs/:tabId/payments` takes `session_id`, one or two payments, a `label` (the part's name) and `client_id`. Each payment is a `sale` movement with `ref_type = 'tab'`, the label in `reason` and the account in `note`; never above what is left. The transaction locks the account and the session; paying the rest closes it. A duplicate `client_id` answers the current state.
 - `GET /clubs/:id/cash` adds `open_tabs`.
+- `GET /bar/summary` feeds the panel's badge: open tabs, tabs that asked for the bill and comandas to deliver (tabs and counter sales with a pending item). It runs `ensureCourtTabs` too, so court tabs open while the panel is on another section.
 
 ### HTTP behavior
 

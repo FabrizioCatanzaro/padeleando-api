@@ -174,6 +174,23 @@ router.get('/clubs/:id/bar', requireAuth, requireClubCash, async (req, res, next
   } catch (err) { next(err); }
 });
 
+// GET /api/clubs/:id/bar/summary: avisos del bar para el menú del panel (comandas y cuentas que pidieron cobrar)
+router.get('/clubs/:id/bar/summary', requireAuth, requireClubCash, async (req, res, next) => {
+  try {
+    const sql = getDb();
+    const id = req.params.id;
+    await ensureCourtTabs(sql, id);
+    const [row] = await sql`
+      SELECT (SELECT COUNT(*)::int FROM club_tabs WHERE club_id = ${id} AND status = 'open') AS open,
+             (SELECT COUNT(*)::int FROM club_tabs WHERE club_id = ${id} AND status = 'open' AND asked_bill) AS asked,
+             (SELECT COUNT(DISTINCT i.tab_id)::int FROM club_tab_items i JOIN club_tabs t ON t.id = i.tab_id
+               WHERE i.club_id = ${id} AND i.kitchen = 'pending' AND i.voided_at IS NULL AND t.status <> 'cancelled')
+             + (SELECT COUNT(DISTINCT i.sale_id)::int FROM club_sale_items i WHERE i.club_id = ${id} AND i.kitchen = 'pending') AS kitchen
+    `;
+    res.json(row);
+  } catch (err) { next(err); }
+});
+
 // POST /api/clubs/:id/bar/court-tabs: abre a mano la cuenta de una reserva o de un turno fijo; si estaba cerrada sin cobrar, la reabre
 router.post('/clubs/:id/bar/court-tabs', requireAuth, requireClubCashWrite, async (req, res, next) => {
   try {
