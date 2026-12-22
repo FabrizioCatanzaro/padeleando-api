@@ -17,6 +17,7 @@ import { championCard } from '../lib/homeChampions.js';
 import { listOpenFriendlies } from './friendlies.js';
 import { CLUB_PLAN_ENABLED, clubMonthlyPrice } from '../lib/planCatalog.js';
 import { clubPlanState, parsePlanRequest } from '../lib/clubPlan.js';
+import { checkClubPlanPrice } from '../lib/clubPlanPrice.js';
 import { saveUserMp, exchangeCode, backWithResult } from '../lib/mpAccount.js';
 import { releasePendingLinks } from '../lib/registrationPayment.js';
 import { parseClubLocation, parseLocationFilter, hasLocation } from '../lib/clubLocation.js';
@@ -1275,6 +1276,7 @@ router.put('/:id/pricing', requireAuth, requireClubManage, async (req, res, next
     ` : null]);
     const out = { price_bands: await bandsQuery(sql, req.params.id), light_fee: club.light_fee };
     if (cp) out.court_prices = courtPrices ?? [];
+    if (cp?.prices.length) checkClubPlanPrice(sql, req.params.id).catch((e) => console.error('club plan price', e));
     res.json(out);
   } catch (err) { next(err); }
 });
@@ -1330,6 +1332,7 @@ router.post('/:id/courts', requireAuth, requireClubManage, async (req, res, next
       RETURNING id, name, floor_type, wall_type, covered, lit, external_play, price_30, price_60, floor_color, description, no_light_from, active, sort_order
     `;
     await syncLegacyCourtsCount(sql, req.params.id);
+    checkClubPlanPrice(sql, req.params.id).catch((e) => console.error('club plan price', e));
     res.status(201).json(court);
   } catch (err) { next(err); }
 });
@@ -1356,6 +1359,7 @@ router.put('/:id/courts/:courtId', requireAuth, requireClubManage, async (req, r
     `;
     if (!court) return res.status(404).json({ error: 'Cancha no encontrada' });
     await syncLegacyCourtsCount(sql, req.params.id);
+    checkClubPlanPrice(sql, req.params.id).catch((e) => console.error('club plan price', e));
     res.json(court);
   } catch (err) { next(err); }
 });
@@ -1369,6 +1373,7 @@ router.delete('/:id/courts/:courtId', requireAuth, requireClubManage, async (req
     `;
     if (!deleted) return res.status(404).json({ error: 'Cancha no encontrada' });
     await syncLegacyCourtsCount(sql, req.params.id);
+    checkClubPlanPrice(sql, req.params.id).catch((e) => console.error('club plan price', e));
     res.json({ ok: true });
   } catch (err) { next(err); }
 });

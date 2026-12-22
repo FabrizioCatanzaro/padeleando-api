@@ -10,7 +10,8 @@ import { linkPreapprovalToUser } from './subscriptions.js';
 import { mdToHtml, personalize } from '../lib/richText.js';
 import AdminBroadcastTemplate from '../emails/AdminBroadcast.jsx';
 import { color as mailColor } from '../emails/theme.js';
-import { PLANS, clubMonthlyPrice } from '../lib/planCatalog.js';
+import { PLANS, clubMonthlyPrice, ownerPlanPrice } from '../lib/planCatalog.js';
+import { ownerCourtsSql } from '../lib/clubPlanPrice.js';
 import { parseClubGrant } from '../lib/clubPlan.js';
 import { ANON_ID } from '../lib/deleteUser.js';
 import { normalizeLive } from '../lib/live.js';
@@ -269,7 +270,9 @@ router.get('/users/:id', async (req, res, next) => {
            WHERE p.user_id = u.id) AS playing_groups,
           (SELECT COALESCE(json_agg(json_build_object('id', c.id, 'name', c.name) ORDER BY c.name), '[]')
            FROM clubs c WHERE c.owner_id = u.id) AS clubs,
-          u.club_trial_ends_at
+          u.club_trial_ends_at,
+          (SELECT COALESCE(json_agg(json_build_object('club_id', cc.club_id, 'active', cc.active, 'price_60', cc.price_60)), '[]')
+           FROM club_courts cc JOIN clubs c ON c.id = cc.club_id WHERE c.owner_id = u.id) AS club_courts
         FROM users u WHERE u.id = ${id}
       `,
       ...playedRowsQueries(sql, id),
@@ -283,8 +286,10 @@ router.get('/users/:id', async (req, res, next) => {
     if (!user) return res.status(404).json({ error: 'Usuario no encontrado' });
     const changedAt = user.username_changed_at ? new Date(user.username_changed_at) : null;
     const nextChange = changedAt ? new Date(changedAt.getTime() + USERNAME_WAIT_DAYS * 86400000) : null;
+    const { club_courts: clubCourts, ...rest } = user;
     res.json({
-      ...user,
+      ...rest,
+      club_plan_price: rest.clubs.length ? ownerPlanPrice(clubCourts) : null,
       username_change_at: nextChange && nextChange > new Date() ? nextChange : null,
       matches: sumPlayed(id, base, bracketRows, friendly).partidos,
       actions,
@@ -546,7 +551,8 @@ router.post('/users/:id/grant-club-plan', async (req, res, next) => {
         INSERT INTO notifications (id, user_id, type, actor_id, entity_id, body)
         SELECT substr(md5(random()::text || s.id), 1, 7), ${id}, 'club_plan_granted', ${req.user.id}, ${user.club_id}, ${grant.billing_period}
         FROM s
-      )
+      ),
+      seen AS (DELETE FROM notifications WHERE type = 'club_plan_price' AND entity_id = ${id})
       SELECT * FROM s
     `;
     await logAction(sql, req.user.id, id, 'grant_plan', { plan: 'club', billing: grant.billing_period, starts_at: grant.starts_at, amount: grant.amount });
@@ -692,8 +698,11 @@ router.post('/users/:id/extend-plan', async (req, res, next) => {
     const sql = getDb();
     const days = Math.max(1, Math.min(365, parseInt(req.body?.days ?? '30', 10) || 30));
     const renew = req.body?.renew === true;
+    const courts = renew ? await ownerCourtsSql(sql, req.params.id) : [];
+    const newAmount = renew && courts.length ? ownerPlanPrice(courts) : null;
     const [sub] = await sql`
-      UPDATE subscriptions SET ends_at = CASE
+      UPDATE subscriptions SET amount = CASE WHEN plan = 'club' AND ${newAmount}::numeric IS NOT NULL THEN ${newAmount}::numeric ELSE amount END,
+        ends_at = CASE
           WHEN ${renew}::boolean AND billing_period = 'annual'  THEN ends_at + INTERVAL '1 year'
           WHEN ${renew}::boolean AND billing_period = 'monthly' THEN ends_at + INTERVAL '1 month'
           ELSE GREATEST(ends_at, NOW()) + ${days} * INTERVAL '1 day' END
@@ -702,6 +711,7 @@ router.post('/users/:id/extend-plan', async (req, res, next) => {
       RETURNING id, plan, billing_period, status, starts_at, ends_at, amount
     `;
     if (!sub) return res.status(409).json({ error: 'No tiene un plan dado a mano para extender' });
+    if (renew) await sql`DELETE FROM notifications WHERE type = 'club_plan_price' AND entity_id = ${req.params.id}`;
     await logAction(sql, req.user.id, req.params.id, 'extend_plan', { plan: sub.plan, days, ends_at: sub.ends_at });
     res.json(sub);
   } catch (err) { next(err); }

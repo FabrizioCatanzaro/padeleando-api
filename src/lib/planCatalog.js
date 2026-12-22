@@ -44,11 +44,18 @@ export function mpPlanIndex(env = process.env) {
   return out;
 }
 
-/** Abono del club: canchas activas × promedio del turno de 1 h, con piso. */
+/** Abono del club: canchas activas × el turno de 1 h de la cancha más cara, con piso. */
 export function clubMonthlyPrice(courts = []) {
   const active = courts.filter((c) => c.active !== false);
   const priced = active.map((c) => Number(c.price_60)).filter((p) => Number.isFinite(p) && p > 0);
   if (!active.length || !priced.length) return CLUB_MIN_PRICE;
-  const avg = priced.reduce((a, b) => a + b, 0) / priced.length;
-  return Math.max(CLUB_MIN_PRICE, Math.round(active.length * avg));
+  return Math.max(CLUB_MIN_PRICE, Math.round(active.length * Math.max(...priced)));
+}
+
+/** Abono de una cuenta dueña de uno o más clubes: la suma del abono de cada club. */
+export function ownerPlanPrice(courts = []) {
+  const byClub = new Map();
+  for (const c of courts) byClub.set(c.club_id, [...(byClub.get(c.club_id) ?? []), c]);
+  if (!byClub.size) return CLUB_MIN_PRICE;
+  return [...byClub.values()].reduce((sum, list) => sum + clubMonthlyPrice(list), 0);
 }

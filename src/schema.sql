@@ -398,7 +398,7 @@ ALTER TABLE IF EXISTS notifications ADD CONSTRAINT notifications_type_check
                   'friendly_updated','friendly_proposal','friendly_confirmed','friendly_cancelled','friendly_reminder',
                   'registration_refund_failed','commission_due','club_tournament_signup','join_request_decided',
                   'club_staff_invite','club_staff_joined','fixed_turn_created','fixed_turn_absence',
-                  'club_trial_ending','club_plan_request','club_plan_granted'));
+                  'club_trial_ending','club_plan_request','club_plan_granted','club_plan_price'));
 
 -- Broadcasts de admin: lista de destinatarios cuando target = 'user' (varios usuarios).
 -- La tabla vive en migration_admin_broadcasts.sql; el IF EXISTS evita fallar si aún no se creó.
