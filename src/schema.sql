@@ -1394,3 +1394,9 @@ CREATE TABLE IF NOT EXISTS club_plan_requests (
   created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE UNIQUE INDEX IF NOT EXISTS uq_club_plan_request_open ON club_plan_requests(club_id) WHERE status = 'pending';
+
+-- Pedido del plan Club de alguien que todavía no tiene club en Padeleando
+ALTER TABLE club_plan_requests ALTER COLUMN club_id DROP NOT NULL;
+ALTER TABLE club_plan_requests ADD COLUMN IF NOT EXISTS club_name TEXT;
+ALTER TABLE club_plan_requests ADD COLUMN IF NOT EXISTS locality TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_club_plan_request_user_open ON club_plan_requests(user_id) WHERE status = 'pending' AND club_id IS NULL;

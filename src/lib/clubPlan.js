@@ -20,10 +20,13 @@ export function clubPlanState({ enabled, paid, sub, trialEndsAt, requestedAt, no
   };
 }
 
-/** Pedido del plan: teléfono y una nota opcionales. */
+/** Pedido del plan: teléfono y una nota opcionales; sin club propio, el nombre del club. */
 export function parsePlanRequest(body) {
   const phone = text(body?.phone, 30).replace(/[^\d+\s()-]/g, '').trim();
-  return { phone: phone || null, note: text(body?.note, 300) || null };
+  return {
+    phone: phone || null, note: text(body?.note, 300) || null,
+    club_name: text(body?.club_name, 80) || null, locality: text(body?.locality, 80) || null,
+  };
 }
 
 const AR_OFFSET = '-03:00';

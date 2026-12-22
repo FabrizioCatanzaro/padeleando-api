@@ -24,8 +24,8 @@ test('clubPlanBlock', () => {
 });
 
 test('parsePlanRequest', () => {
-  assert.deepEqual(parsePlanRequest({ phone: ' +54 9 11 1234-5678 <b>', note: '  hola ' }), { phone: '+54 9 11 1234-5678', note: 'hola' });
-  assert.deepEqual(parsePlanRequest({}), { phone: null, note: null });
+  assert.deepEqual(parsePlanRequest({ phone: ' +54 9 11 1234-5678 <b>', note: '  hola ', club_name: ' Bela ' }), { phone: '+54 9 11 1234-5678', note: 'hola', club_name: 'Bela', locality: null });
+  assert.deepEqual(parsePlanRequest({}), { phone: null, note: null, club_name: null, locality: null });
 });
 
 test('parseClubGrant', () => {

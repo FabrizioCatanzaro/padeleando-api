@@ -86,8 +86,8 @@ router.get('/overview', async (_req, res, next) => {
            FROM club_requests WHERE status = 'pending') AS requests,
           (SELECT json_build_object('count', COUNT(*)::int, 'oldest', MIN(k.created_at), 'club', MIN(c.name))
            FROM club_claims k JOIN clubs c ON c.id = k.club_id WHERE k.status = 'pending') AS claims,
-          (SELECT json_build_object('count', COUNT(*)::int, 'oldest', MIN(r.created_at), 'club', MIN(c.name))
-           FROM club_plan_requests r JOIN clubs c ON c.id = r.club_id WHERE r.status = 'pending') AS plan_requests,
+          (SELECT json_build_object('count', COUNT(*)::int, 'oldest', MIN(r.created_at), 'club', MIN(COALESCE(c.name, r.club_name)))
+           FROM club_plan_requests r LEFT JOIN clubs c ON c.id = r.club_id WHERE r.status = 'pending') AS plan_requests,
           (SELECT COALESCE(json_agg(x ORDER BY x.count DESC), '[]') FROM (
              SELECT t.id, t.name, t.group_id, COUNT(*)::int AS count
              FROM tournament_registrations r JOIN tournaments t ON t.id = r.tournament_id
@@ -561,7 +561,7 @@ router.get('/club-plan-requests', async (req, res, next) => {
     const all = req.query.status === 'todas';
     const rows = await sql`
       SELECT r.id, r.status, r.phone, r.note, r.created_at, r.handled_at,
-             c.id AS club_id, c.name AS club_name, c.locality, c.province,
+             c.id AS club_id, COALESCE(c.name, r.club_name) AS club_name, COALESCE(c.locality, r.locality) AS locality, c.province,
              u.id AS user_id, u.name AS user_name, u.username, u.email, u.whatsapp, u.club_trial_ends_at,
              (SELECT COALESCE(json_agg(json_build_object('active', cc.active, 'price_60', cc.price_60)), '[]')
               FROM club_courts cc WHERE cc.club_id = c.id) AS courts,
@@ -569,7 +569,7 @@ router.get('/club-plan-requests', async (req, res, next) => {
                 SELECT s.plan, s.billing_period, s.starts_at, s.ends_at, s.amount FROM subscriptions s
                 WHERE s.user_id = u.id AND s.status = 'active' ORDER BY s.created_at DESC LIMIT 1) x) AS subscription
       FROM club_plan_requests r
-      JOIN clubs c ON c.id = r.club_id
+      LEFT JOIN clubs c ON c.id = r.club_id
       JOIN users u ON u.id = r.user_id
       WHERE ${all}::boolean OR r.status = 'pending'
       ORDER BY (r.status = 'pending') DESC, r.created_at DESC
@@ -580,6 +580,27 @@ router.get('/club-plan-requests', async (req, res, next) => {
       courts_active: courts.filter((c) => c.active !== false).length,
       suggested_amount: clubMonthlyPrice(courts),
     })));
+  } catch (err) { next(err); }
+});
+
+// ── PATCH /api/admin/club-plan-requests/:id/club ──────────────────────────────
+// Asigna un club sin dueño a quien pidió el plan; el trigger le da la prueba si es su primer club.
+router.patch('/club-plan-requests/:id/club', async (req, res, next) => {
+  try {
+    const sql = getDb();
+    const clubId = typeof req.body?.club_id === 'string' ? req.body.club_id : null;
+    const [row] = await sql`
+      WITH r AS (SELECT id, user_id FROM club_plan_requests WHERE id = ${req.params.id} AND status = 'pending' AND club_id IS NULL),
+      c AS (
+        UPDATE clubs SET owner_id = r.user_id FROM r
+        WHERE clubs.id = ${clubId} AND clubs.owner_id IS NULL
+        RETURNING clubs.id, clubs.name
+      ),
+      u AS (UPDATE club_plan_requests SET club_id = c.id FROM c WHERE club_plan_requests.id = ${req.params.id} RETURNING club_plan_requests.id)
+      SELECT c.id, c.name, (SELECT COUNT(*) FROM u)::int AS updated FROM c
+    `;
+    if (!row) return res.status(409).json({ error: 'El pedido ya tiene club o ese club ya tiene dueño' });
+    res.json({ club_id: row.id, club_name: row.name });
   } catch (err) { next(err); }
 });
 
