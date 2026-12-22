@@ -272,7 +272,7 @@ router.get('/clubs/:id/agenda', requireAuth, requireClubBookingManage, async (re
     const today = arNow().date;
     const date = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.date ?? '')) ? req.query.date : today;
     const next = addDaysStr(date, 1);
-    const [bookings, turns, pending, avisos] = await Promise.all([
+    const [bookings, turns, pending, avisos, tabs, [club]] = await Promise.all([
       sql`
         SELECT b.id, b.group_id, b.court_id, cc.name AS court_name, b.date, b.start_time, b.duration_minutes, b.price,
                b.status, b.guest_name, b.guest_contact, b.user_id, u.username AS user_username, u.avatar_url AS user_avatar_url,
@@ -312,7 +312,17 @@ router.get('/clubs/:id/agenda', requireAuth, requireClubBookingManage, async (re
         WHERE t.club_id = ${req.params.id} AND s.kind = 'aviso' AND s.date >= ${today}
         ORDER BY s.date LIMIT 30
       `,
+      sql`
+        SELECT x.id, x.status, x.booking_group_id, x.fixed_turn_id, to_char(x.turn_date, 'YYYY-MM-DD') AS turn_date FROM club_tabs x
+        WHERE x.club_id = ${req.params.id} AND x.kind = 'court' AND x.status <> 'cancelled'
+          AND (x.turn_date BETWEEN ${date} AND ${next}
+            OR x.booking_group_id IN (SELECT b.group_id FROM bookings b WHERE b.club_id = ${req.params.id} AND b.date BETWEEN ${date} AND ${next}))
+      `,
+      sql`SELECT court_tabs FROM clubs WHERE id = ${req.params.id}`,
     ]);
+    const tabOf = (t) => (t ? { id: t.id, status: t.status } : null);
+    const byGroup = new Map(tabs.filter((t) => t.booking_group_id).map((t) => [t.booking_group_id, t]));
+    const byTurn = new Map(tabs.filter((t) => t.fixed_turn_id).map((t) => [`${t.fixed_turn_id}|${t.turn_date}`, t]));
     const fixed = [];
     for (const t of turns) {
       for (const d of turnDates(t, date, next, t.skips)) {
@@ -321,11 +331,13 @@ router.get('/clubs/:id/agenda', requireAuth, requireClubBookingManage, async (re
           turn_id: t.id, date: d.date, state: d.state, court_id: t.court_id, court_name: t.court_name,
           start: String(t.start_time).slice(0, 5), end: endTime(t), slots: t.slots,
           who: t.guest_name ?? t.user_name ?? 'Turno fijo', user_username: t.user_username, guest_contact: t.guest_contact,
+          tab: tabOf(byTurn.get(`${t.id}|${d.date}`)),
         });
       }
     }
     res.json({
-      date, bookings, fixed,
+      date, court_tabs: !!club?.court_tabs,
+      bookings: bookings.map((b) => ({ ...b, tab: tabOf(byGroup.get(b.group_id)) })), fixed,
       pending: pending.map(({ end_ts, ...p }) => ({ ...p, end: String(end_ts).slice(0, 5) })),
       avisos: avisos.map((a) => ({ ...a, start: String(a.start_time).slice(0, 5), end: endTime(a) })),
     });

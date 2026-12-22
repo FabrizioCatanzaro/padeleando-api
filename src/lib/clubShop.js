@@ -17,8 +17,8 @@ export const DEFAULT_PAYMENT_METHODS = [
   { kind: 'account', name: 'Cuenta corriente', active: false },
 ];
 export const DEFAULT_CATEGORIES = [
-  { name: 'Bebidas', extras: false }, { name: 'Comidas', extras: true },
-  { name: 'Tienda', extras: false }, { name: 'Alquiler de paletas', extras: false },
+  { name: 'Bebidas', extras: false, kitchen: false }, { name: 'Comidas', extras: true, kitchen: true },
+  { name: 'Tienda', extras: false, kitchen: false }, { name: 'Alquiler de paletas', extras: false, kitchen: false },
 ];
 
 const text = (v, max) => (typeof v === 'string' ? v.trim().replace(/\s+/g, ' ').slice(0, max) : '');
@@ -100,7 +100,7 @@ export function parseCategories(list, knownIds = []) {
   for (const c of list) {
     const name = text(c?.name, 30);
     if (!name) return { error: 'Cada categoría necesita un nombre' };
-    out.push({ id: known.has(c.id) ? c.id : null, name, extras: c.extras === true });
+    out.push({ id: known.has(c.id) ? c.id : null, name, extras: c.extras === true, kitchen: c.kitchen === true });
   }
   if (out.length > MAX_CATEGORIES) return { error: `Hasta ${MAX_CATEGORIES} categorías` };
   const dup = uniqueNames(out, 'categorías');

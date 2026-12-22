@@ -13,7 +13,7 @@ export function tabTotals(tab, items = [], payments = []) {
 
 /** "Mesa 4 · Carla", "Mesa 2" o la etiqueta de la cancha. */
 export function tabLabel(tab) {
-  if (tab.kind === 'court') return tab.court_label ?? 'Cancha';
+  if (tab.kind === 'court') return `${tab.court_label ?? 'Cancha'}${tab.name ? ` · ${tab.name}` : ''}`;
   return `Mesa ${tab.table_number}${tab.name ? ` · ${tab.name}` : ''}`;
 }
 

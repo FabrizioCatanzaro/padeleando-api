@@ -27,7 +27,7 @@ test('parsePaymentMethods: efectivo siempre activo y sin repetir los fijos', () 
 });
 
 test('parseCategories y parseExtras', () => {
-  assert.deepEqual(parseCategories([{ name: 'Comidas', extras: true }]).categories, [{ id: null, name: 'Comidas', extras: true, sort_order: 0 }]);
+  assert.deepEqual(parseCategories([{ name: 'Comidas', extras: true, kitchen: true }]).categories, [{ id: null, name: 'Comidas', extras: true, kitchen: true, sort_order: 0 }]);
   assert.ok(parseCategories([{ name: '' }]).error);
   assert.deepEqual(parseExtras([{ name: 'Huevo frito', price: '800' }]).extras, [{ id: null, name: 'Huevo frito', price: 800, sort_order: 0 }]);
   assert.ok(parseExtras([{ name: 'Huevo', price: '' }]).error);

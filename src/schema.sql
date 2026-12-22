@@ -1442,3 +1442,18 @@ CREATE TABLE IF NOT EXISTS club_tab_items (
 );
 CREATE INDEX IF NOT EXISTS idx_club_tab_items_tab ON club_tab_items(tab_id);
 CREATE INDEX IF NOT EXISTS idx_club_tab_items_kitchen ON club_tab_items(club_id) WHERE kitchen = 'pending' AND voided_at IS NULL;
+
+-- Etapa C · cocina por categoría, comandas de mostrador, cuenta de la cancha y división por consumo
+ALTER TABLE club_product_categories ADD COLUMN IF NOT EXISTS kitchen BOOLEAN;
+UPDATE club_product_categories SET kitchen = extras WHERE kitchen IS NULL;
+ALTER TABLE club_product_categories ALTER COLUMN kitchen SET DEFAULT false;
+ALTER TABLE club_product_categories ALTER COLUMN kitchen SET NOT NULL;
+ALTER TABLE club_sale_items ADD COLUMN IF NOT EXISTS kitchen TEXT CHECK (kitchen IN ('pending', 'delivered'));
+CREATE INDEX IF NOT EXISTS idx_club_sale_items_kitchen ON club_sale_items(club_id) WHERE kitchen = 'pending';
+ALTER TABLE club_tabs ADD COLUMN IF NOT EXISTS fixed_turn_id TEXT REFERENCES club_fixed_turns(id) ON DELETE SET NULL;
+ALTER TABLE club_tabs ADD COLUMN IF NOT EXISTS turn_date     DATE;
+ALTER TABLE club_tabs ADD COLUMN IF NOT EXISTS starts_at     TIMESTAMPTZ;
+ALTER TABLE club_tabs ADD COLUMN IF NOT EXISTS court_minutes INT;
+ALTER TABLE club_tabs ADD COLUMN IF NOT EXISTS split         JSONB;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_club_tab_fixed ON club_tabs(club_id, fixed_turn_id, turn_date) WHERE fixed_turn_id IS NOT NULL;
+ALTER TABLE club_tab_items ADD COLUMN IF NOT EXISTS part TEXT;

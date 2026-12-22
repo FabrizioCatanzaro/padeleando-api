@@ -6,7 +6,8 @@ import { requireClubCash, requireClubCashWrite } from '../middleware/access.js';
 import { parseOpen, parseMovement, expectedByMethod, closeSummary, parseClientId, parseQueuedAt } from '../lib/cashRegister.js';
 import { loadShop } from './clubShop.js';
 import { parseSale } from '../lib/clubSales.js';
-import { openTabsQuery, shapeTab } from './clubBar.js';
+import { kitchenFlags } from '../lib/courtTabs.js';
+import { openTabsQuery, shapeTab, ensureCourtTabs } from './clubBar.js';
 
 const router = Router();
 const money = (v) => (v == null ? null : Number(v));
@@ -72,7 +73,9 @@ export async function loadCash(sql, clubId) {
 
 router.get('/clubs/:id/cash', requireAuth, requireClubCash, async (req, res, next) => {
   try {
-    res.json(await loadCash(getDb(), req.params.id));
+    const sql = getDb();
+    await ensureCourtTabs(sql, req.params.id);
+    res.json(await loadCash(sql, req.params.id));
   } catch (err) { next(err); }
 });
 
@@ -170,20 +173,24 @@ router.post('/clubs/:id/cash/sales', requireAuth, requireClubCashWrite, async (r
     const sessionId = req.body?.session_id ?? null;
     const clientId = parseClientId(req.body?.client_id);
     const queuedAt = parseQueuedAt(req.body?.queued_at);
-    const [[session], products, extras, methods, [dup]] = await Promise.all([
+    const [[session], products, extras, methods, [dup], kitchenCats, [club]] = await Promise.all([
       sql`SELECT id, register_id FROM club_cash_sessions WHERE id = ${sessionId} AND club_id = ${clubId} AND closed_at IS NULL`,
-      sql`SELECT id, name, price, track_stock, register_ids, active FROM club_products WHERE club_id = ${clubId}`,
+      sql`SELECT id, name, price, track_stock, register_ids, active, category_id FROM club_products WHERE club_id = ${clubId}`,
       sql`SELECT id, name, price FROM club_extras WHERE club_id = ${clubId} AND active`,
       sql`SELECT id FROM club_payment_methods WHERE club_id = ${clubId} AND active AND kind <> 'account'`,
       clientId ? sql`SELECT id, total FROM club_sales WHERE club_id = ${clubId} AND client_id = ${clientId}` : [],
+      sql`SELECT id FROM club_product_categories WHERE club_id = ${clubId} AND kitchen`,
+      sql`SELECT kitchen_orders FROM clubs WHERE id = ${clubId}`,
     ]);
     if (dup) return res.json({ ...(await loadCash(sql, clubId)), sale: { id: dup.id, total: Number(dup.total) }, stock: [], duplicate: true });
     if (!session) return res.status(409).json({ error: 'La caja está cerrada' });
+    const productMap = new Map(products.map((p) => [p.id, p]));
     const { sale, error, code, total } = parseSale(req.body, {
-      products: new Map(products.map((p) => [p.id, p])), extras: new Map(extras.map((e) => [e.id, e])),
+      products: productMap, extras: new Map(extras.map((e) => [e.id, e])),
       methodIds: methods.map((m) => m.id), registerId: session.register_id,
     });
     if (error) return res.status(code ? 409 : 400).json({ error, code, total });
+    const kitchen = kitchenFlags(sale.items, req.body.items, { enabled: !!club?.kitchen_orders, kitchenCats: new Set(kitchenCats.map((c) => c.id)), products: productMap });
 
     const saleId = uid();
     let stock
@@ -198,10 +205,10 @@ router.post('/clubs/:id/cash/sales', requireAuth, requireClubCashWrite, async (r
         [saleId, clubId, session.id, session.register_id, sale.total, sale.summary, req.user.id, clientId, open.rows[0].opened_at, queuedAt],
       );
       await client.query(
-        `INSERT INTO club_sale_items (id, sale_id, club_id, product_id, name, unit_price, qty, extras, removals, note, line_total, unlisted, sort_order)
-         SELECT x.id, $1, $2, x.product_id, x.name, x.unit_price, x.qty, x.extras, x.removals, x.note, x.line_total, x.unlisted, x.sort_order
-         FROM jsonb_to_recordset($3::jsonb) AS x(id text, product_id text, name text, unit_price numeric, qty int, extras jsonb, removals jsonb, note text, line_total numeric, unlisted boolean, sort_order int)`,
-        [saleId, clubId, JSON.stringify(sale.items.map((i, n) => ({ ...i, id: uid(), sort_order: n })))],
+        `INSERT INTO club_sale_items (id, sale_id, club_id, product_id, name, unit_price, qty, extras, removals, note, line_total, unlisted, sort_order, kitchen)
+         SELECT x.id, $1, $2, x.product_id, x.name, x.unit_price, x.qty, x.extras, x.removals, x.note, x.line_total, x.unlisted, x.sort_order, x.kitchen
+         FROM jsonb_to_recordset($3::jsonb) AS x(id text, product_id text, name text, unit_price numeric, qty int, extras jsonb, removals jsonb, note text, line_total numeric, unlisted boolean, sort_order int, kitchen text)`,
+        [saleId, clubId, JSON.stringify(sale.items.map((i, n) => ({ ...i, id: uid(), sort_order: n, kitchen: kitchen[n] })))],
       );
       await client.query(
         `INSERT INTO club_cash_movements (id, club_id, session_id, kind, method_id, amount, note, ref_type, ref_id, created_by, created_at)

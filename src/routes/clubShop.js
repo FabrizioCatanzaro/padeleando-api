@@ -30,10 +30,10 @@ function seedShop(sql, clubId) {
       FROM s, jsonb_to_recordset(${JSON.stringify(withIds(DEFAULT_PAYMENT_METHODS))}::jsonb)
         AS x(id text, kind text, name text, active boolean, sort_order int)
     )
-    INSERT INTO club_product_categories (id, club_id, name, extras, sort_order)
-    SELECT x.id, s.id, x.name, x.extras, x.sort_order
+    INSERT INTO club_product_categories (id, club_id, name, extras, kitchen, sort_order)
+    SELECT x.id, s.id, x.name, x.extras, x.kitchen, x.sort_order
     FROM s, jsonb_to_recordset(${JSON.stringify(withIds(DEFAULT_CATEGORIES))}::jsonb)
-      AS x(id text, name text, extras boolean, sort_order int)
+      AS x(id text, name text, extras boolean, kitchen boolean, sort_order int)
   `;
 }
 
@@ -42,7 +42,7 @@ function shopQueries(sql, clubId) {
     sql`SELECT shop_seeded, bar_tables, court_tabs, kitchen_orders FROM clubs WHERE id = ${clubId}`,
     sql`SELECT id, name, description, opening_float, is_main FROM club_registers WHERE club_id = ${clubId} AND active ORDER BY sort_order, created_at`,
     sql`SELECT id, kind, name, active FROM club_payment_methods WHERE club_id = ${clubId} ORDER BY sort_order, created_at`,
-    sql`SELECT id, name, extras FROM club_product_categories WHERE club_id = ${clubId} ORDER BY sort_order, created_at`,
+    sql`SELECT id, name, extras, kitchen FROM club_product_categories WHERE club_id = ${clubId} ORDER BY sort_order, created_at`,
     sql`SELECT id, name, price FROM club_extras WHERE club_id = ${clubId} AND active ORDER BY sort_order, created_at`,
     sql.query(`SELECT ${PRODUCT_COLS} FROM club_products p WHERE p.club_id = $1 ORDER BY p.active DESC, lower(p.name)`, [clubId]),
   ]);
@@ -123,7 +123,7 @@ router.put('/clubs/:id/shop/config', requireAuth, requireClubShopConfig, async (
       });
       await upsertList(client, {
         table: 'club_product_categories', clubId, rows: parsed.categories, onMissing: 'delete',
-        cols: ['id', 'name', 'extras', 'sort_order'], types: ['text', 'text', 'boolean', 'int'],
+        cols: ['id', 'name', 'extras', 'kitchen', 'sort_order'], types: ['text', 'text', 'boolean', 'boolean', 'int'],
       });
       await upsertList(client, {
         table: 'club_extras', clubId, rows: parsed.extras.map((e) => ({ ...e, active: true })),
