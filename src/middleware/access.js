@@ -157,6 +157,9 @@ export const requireClubShopRead = clubGuard(['caja', 'stock', 'config'], false)
 export const requireClubCatalog = clubGuard(['stock', 'config'], false, { needsPlan: true });
 export const requireClubShopConfig = clubGuard('config', false, { needsPlan: true });
 
+// Compras y proveedores: los ve y los carga quien maneja stock o la configuración
+export const requireClubStockRead = clubGuard(['stock', 'config'], false);
+
 // Caja: verla y cerrarla queda siempre; abrir, cobrar, ingresos y egresos piden el plan Club
 export const requireClubCash = clubGuard('caja', false);
 export const requireClubCashWrite = clubGuard('caja', false, { needsPlan: true });

@@ -389,6 +389,15 @@ Route sizes are uneven on purpose: `groups.js` (~1.2k lines) and `tournaments.js
 - **Bar**: see [Bar del club](#bar-del-club).
 - **Offline queue**: sales and manual movements take `client_id` (`parseClientId`) and `queued_at` (`parseQueuedAt`: not in the future, at most 24 h old). `client_id` is unique per club (`uq_club_sales_client`, `uq_cash_movements_client`): a retry of something already saved answers 200 with `duplicate: true` and the current cash state, never a second charge. `queued_at` becomes `created_at`, never before the session opened. A queued sale whose prices changed still gets 409 `price_changed`.
 
+### Stock del club
+
+- `routes/clubStock.js` (mounted at `/api`; reads with `requireClubStockRead`, stock or config; writes with `requireClubCatalog`, which needs the Club plan), rules in `lib/clubPurchases.js` (tested). Tables `club_suppliers` (one active name per club: `uq_club_supplier_name`), `club_purchases` (`on_credit`, `movement_id` when paid now), `club_purchase_items`, `club_supplier_payments` and `club_stock_moves` (every adjustment and purchase with its delta and what was left).
+- `GET /clubs/:id/stock`: suppliers with `balance` (purchases on credit minus payments) and their last purchase, `owed`, the last 50 purchases with how they were paid, registers with their open session and payment methods. Writes answer the same shape. `GET /suppliers/:sid/ledger`: purchases and payments, latest first.
+- `POST /products/:productId/adjust` (`parseAdjust`): a non-zero delta and a reason (`rotura`, `vencimiento`, `consumo`, `conteo`, `otro` with a note); the product locked `FOR UPDATE`, only if it tracks stock. Stock can go negative, as with sales.
+- `POST /purchases` (`parsePurchase`): active catalog products once each, quantity and unit cost, a date that is not future nor older than a year. `pay { session_id, method_id }` takes it from an open register as an `out` movement with reason `proveedor` and `ref_type = 'purchase'`; without `pay` it is a debt and needs a supplier. One transaction: the movement, the purchase, its items, the cost of every product, the stock of the ones that track it and their stock moves.
+- `POST /suppliers/:sid/payments` (`parseSupplierPayment`): never above the balance, computed inside the transaction with the supplier locked. With `session_id` it is an `out` movement (`ref_type = 'supplier'`); without it, it only lowers the debt.
+- `POST /suppliers` and `PUT /suppliers/:sid` (name, contact, note, `active`); a repeated active name answers 409. Archiving keeps the history.
+
 ### Bar del club
 
 - `routes/clubBar.js` (mounted at `/api`, `requireClubCash` to read, `requireClubCashWrite` to write), rules in `lib/clubTabs.js` (tested). Tables `club_tabs` (`kind` `table` or `court`, `status` `open`/`closed`/`cancelled`, one open per table: `uq_club_tab_table_open`; one per booking: `uq_club_tab_booking`) and `club_tab_items` (like sale items, plus `kitchen` `pending`/`delivered`, who added it and `voided_at`).

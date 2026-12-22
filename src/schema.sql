@@ -1457,3 +1457,66 @@ ALTER TABLE club_tabs ADD COLUMN IF NOT EXISTS court_minutes INT;
 ALTER TABLE club_tabs ADD COLUMN IF NOT EXISTS split         JSONB;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_club_tab_fixed ON club_tabs(club_id, fixed_turn_id, turn_date) WHERE fixed_turn_id IS NOT NULL;
 ALTER TABLE club_tab_items ADD COLUMN IF NOT EXISTS part TEXT;
+
+-- Etapa C · stock: ajustes con motivo, proveedores, compras y pagos a proveedores
+CREATE TABLE IF NOT EXISTS club_suppliers (
+  id         TEXT PRIMARY KEY,
+  club_id    TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  name       TEXT NOT NULL,
+  contact    TEXT,
+  note       TEXT,
+  active     BOOLEAN NOT NULL DEFAULT true,
+  created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_club_supplier_name ON club_suppliers(club_id, lower(name)) WHERE active;
+CREATE TABLE IF NOT EXISTS club_purchases (
+  id          TEXT PRIMARY KEY,
+  club_id     TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  supplier_id TEXT REFERENCES club_suppliers(id) ON DELETE SET NULL,
+  date        DATE NOT NULL,
+  total       NUMERIC(12,2) NOT NULL CHECK (total >= 0),
+  units       INT NOT NULL DEFAULT 0,
+  on_credit   BOOLEAN NOT NULL,
+  movement_id TEXT REFERENCES club_cash_movements(id) ON DELETE SET NULL,
+  note        TEXT,
+  created_by  TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_club_purchases_club ON club_purchases(club_id, date DESC);
+CREATE INDEX IF NOT EXISTS idx_club_purchases_supplier ON club_purchases(supplier_id) WHERE supplier_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS club_purchase_items (
+  id          TEXT PRIMARY KEY,
+  purchase_id TEXT NOT NULL REFERENCES club_purchases(id) ON DELETE CASCADE,
+  club_id     TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  product_id  TEXT REFERENCES club_products(id) ON DELETE SET NULL,
+  name        TEXT NOT NULL,
+  qty         INT NOT NULL CHECK (qty > 0),
+  unit_cost   NUMERIC(12,2) NOT NULL CHECK (unit_cost >= 0),
+  line_total  NUMERIC(12,2) NOT NULL CHECK (line_total >= 0)
+);
+CREATE INDEX IF NOT EXISTS idx_club_purchase_items_purchase ON club_purchase_items(purchase_id);
+CREATE TABLE IF NOT EXISTS club_supplier_payments (
+  id          TEXT PRIMARY KEY,
+  club_id     TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  supplier_id TEXT NOT NULL REFERENCES club_suppliers(id) ON DELETE CASCADE,
+  amount      NUMERIC(12,2) NOT NULL CHECK (amount > 0),
+  movement_id TEXT REFERENCES club_cash_movements(id) ON DELETE SET NULL,
+  note        TEXT,
+  created_by  TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_club_supplier_payments_supplier ON club_supplier_payments(supplier_id);
+CREATE TABLE IF NOT EXISTS club_stock_moves (
+  id         TEXT PRIMARY KEY,
+  club_id    TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  product_id TEXT NOT NULL REFERENCES club_products(id) ON DELETE CASCADE,
+  delta      INT NOT NULL,
+  qty_after  INT NOT NULL,
+  reason     TEXT NOT NULL CHECK (reason IN ('rotura', 'vencimiento', 'consumo', 'conteo', 'otro', 'compra')),
+  ref_id     TEXT,
+  note       TEXT,
+  created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_club_stock_moves_product ON club_stock_moves(product_id, created_at DESC);
