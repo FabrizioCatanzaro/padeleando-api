@@ -386,7 +386,17 @@ Route sizes are uneven on purpose: `groups.js` (~1.2k lines) and `tournaments.js
 - The API recalculates every price from the catalog: product price plus its extras (a configured extra by id, an extra typed at the counter with its price). When the `total` the client sends differs it answers 409 `price_changed`, so the cashier never charges a stale amount.
 - A product sin cargar has name, price and quantity and moves no stock. One saved to the catalog from the counter keeps `unlisted` on that line.
 - The sale, its items, its movements and the stock decrement go in one transaction that locks the open session (`FOR UPDATE`). Stock can go negative: a wrong count never blocks a sale.
+- **Bar**: see [Bar del club](#bar-del-club).
 - **Offline queue**: sales and manual movements take `client_id` (`parseClientId`) and `queued_at` (`parseQueuedAt`: not in the future, at most 24 h old). `client_id` is unique per club (`uq_club_sales_client`, `uq_cash_movements_client`): a retry of something already saved answers 200 with `duplicate: true` and the current cash state, never a second charge. `queued_at` becomes `created_at`, never before the session opened. A queued sale whose prices changed still gets 409 `price_changed`.
+
+### Bar del club
+
+- `routes/clubBar.js` (mounted at `/api`, `requireClubCash` to read, `requireClubCashWrite` to write), rules in `lib/clubTabs.js` (tested). Tables `club_tabs` (`kind` `table` or `court`, `status` `open`/`closed`/`cancelled`, one open per table: `uq_club_tab_table_open`; one per booking: `uq_club_tab_booking`) and `club_tab_items` (like sale items, plus `kitchen` `pending`/`delivered`, who added it and `voided_at`).
+- `GET /clubs/:id/bar`: tables, the bar switches, open accounts with their totals (`openTabsQuery`, `shapeTab`), pending kitchen items, registers with their open session and payment methods. `GET /bar/tabs/:tabId`: one account with items and payments. Writes answer `{ bar, tab }`.
+- `POST /bar/tabs` opens a table (409 if it is open); `PATCH` changes the name and "pidió la cuenta"; `POST .../cancel` closes a table with no items and no payments.
+- `POST /bar/tabs/:tabId/items` uses `parseItems` from `lib/clubSales.js` (the same prices and extras as a sale, any register) and lowers stock in the same transaction. With `kitchen_orders`, items of a category with extras start `pending`. `DELETE .../items/:itemId` voids a line (never below what was paid, `canVoid`) and returns its stock. `POST /bar/kitchen/delivered` marks items delivered.
+- `POST /bar/tabs/:tabId/payments` takes `session_id`, one or two payments, a `label` (the part's name) and `client_id`. Each payment is a `sale` movement with `ref_type = 'tab'`, the label in `reason` and the account in `note`; never above what is left. The transaction locks the account and the session; paying the rest closes it. A duplicate `client_id` answers the current state.
+- `GET /clubs/:id/cash` adds `open_tabs`.
 
 ### HTTP behavior
 

@@ -6,7 +6,7 @@ const MAX_EXTRAS = 10;
 
 const text = (v, max) => (typeof v === 'string' ? v.trim().replace(/\s+/g, ' ').slice(0, max) : '');
 const qtyOf = (v) => (Number.isInteger(Number(v)) && Number(v) >= 1 && Number(v) <= MAX_QTY ? Number(v) : NaN);
-const sellsIn = (p, registerId) => !p.register_ids?.length || p.register_ids.includes(registerId);
+const sellsIn = (p, registerId) => !registerId || !p.register_ids?.length || p.register_ids.includes(registerId);
 
 function parseExtrasOf(list, extras) {
   if (list == null) return { extras: [] };
@@ -39,15 +39,10 @@ export function saleSummary(items) {
   return s.length > 120 ? `${s.slice(0, 117)}...` : s;
 }
 
-/**
- * Valida una venta y recalcula sus precios desde el catálogo.
- * Devuelve los ítems, el total, los pagos, el resumen y lo que baja del stock.
- */
-export function parseSale(body, { products = new Map(), extras = new Map(), methodIds = [], registerId } = {}) {
-  const list = body?.items;
-  if (!Array.isArray(list) || !list.length) return { error: 'La venta está vacía' };
+/** Valida los productos de una venta o de una cuenta y recalcula sus precios desde el catálogo. */
+export function parseItems(list, { products = new Map(), extras = new Map(), registerId = null, empty = 'La venta está vacía' } = {}) {
+  if (!Array.isArray(list) || !list.length) return { error: empty };
   if (list.length > MAX_SALE_ITEMS) return { error: `Hasta ${MAX_SALE_ITEMS} productos por venta` };
-
   const items = [];
   const stock = new Map();
   for (const raw of list) {
@@ -74,20 +69,38 @@ export function parseSale(body, { products = new Map(), extras = new Map(), meth
     const unit = base.unit_price + ex.extras.reduce((a, e) => a + e.price, 0);
     items.push({ ...base, qty, extras: ex.extras, removals, note, line_total: unit * qty });
   }
-  const total = items.reduce((a, i) => a + i.line_total, 0);
-  if (body.total != null && Number(body.total) !== total) return { error: 'Cambió el precio de algún producto. Revisá la venta.', code: 'price_changed', total };
+  return { items, stock: [...stock] };
+}
 
-  const pays = Array.isArray(body.payments) ? body.payments : [];
-  if (!pays.length || pays.length > 2) return { error: 'Elegí uno o dos medios de pago' };
+/** Uno o dos medios con su monto; cada uno mayor a cero y de un medio distinto. */
+export function parsePayments(pays, { methodIds = [], total = null } = {}) {
+  if (!Array.isArray(pays) || !pays.length || pays.length > 2) return { error: 'Elegí uno o dos medios de pago' };
   const payments = [];
   for (const p of pays) {
     if (!methodIds.includes(p?.method_id)) return { error: 'Elegí el medio de pago' };
-    const amount = pays.length === 1 && p.amount == null ? total : parseMoney(p.amount);
+    const amount = pays.length === 1 && p.amount == null && total != null ? total : parseMoney(p.amount);
     if (!amount || Number.isNaN(amount)) return { error: 'Cada medio necesita un monto mayor a cero' };
     payments.push({ method_id: p.method_id, amount });
   }
   if (payments.length === 2 && payments[0].method_id === payments[1].method_id) return { error: 'Elegí dos medios distintos' };
-  if (payments.reduce((a, p) => a + p.amount, 0) !== total) return { error: 'Los pagos no suman el total' };
+  return { payments, sum: payments.reduce((a, p) => a + p.amount, 0) };
+}
 
-  return { sale: { items, total, payments, summary: saleSummary(items), stock: [...stock] } };
+/**
+ * Valida una venta y recalcula sus precios desde el catálogo.
+ * Devuelve los ítems, el total, los pagos, el resumen y lo que baja del stock.
+ */
+export function parseSale(body, { products = new Map(), extras = new Map(), methodIds = [], registerId } = {}) {
+  const parsed = parseItems(body?.items, { products, extras, registerId });
+  if (parsed.error) return parsed;
+  const { items } = parsed;
+  const total = items.reduce((a, i) => a + i.line_total, 0);
+  if (body.total != null && Number(body.total) !== total) return { error: 'Cambió el precio de algún producto. Revisá la venta.', code: 'price_changed', total };
+
+  const pay = parsePayments(body.payments, { methodIds, total });
+  if (pay.error) return pay;
+  if (pay.sum !== total) return { error: 'Los pagos no suman el total' };
+  const { payments } = pay;
+
+  return { sale: { items, total, payments, summary: saleSummary(items), stock: parsed.stock } };
 }

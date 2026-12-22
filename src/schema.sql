@@ -1400,3 +1400,45 @@ ALTER TABLE club_plan_requests ALTER COLUMN club_id DROP NOT NULL;
 ALTER TABLE club_plan_requests ADD COLUMN IF NOT EXISTS club_name TEXT;
 ALTER TABLE club_plan_requests ADD COLUMN IF NOT EXISTS locality TEXT;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_club_plan_request_user_open ON club_plan_requests(user_id) WHERE status = 'pending' AND club_id IS NULL;
+
+-- Etapa C2 · cuentas del bar: una por mesa abierta o por reserva; los cobros son movimientos 'sale' con ref_type 'tab'
+CREATE TABLE IF NOT EXISTS club_tabs (
+  id               TEXT PRIMARY KEY,
+  club_id          TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  kind             TEXT NOT NULL CHECK (kind IN ('table', 'court')),
+  table_number     INT,
+  name             TEXT,
+  booking_group_id TEXT,
+  court_label      TEXT,
+  court_amount     NUMERIC(12,2),
+  status           TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'closed', 'cancelled')),
+  asked_bill       BOOLEAN NOT NULL DEFAULT false,
+  opened_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  opened_by        TEXT REFERENCES users(id) ON DELETE SET NULL,
+  closed_at        TIMESTAMPTZ,
+  closed_by        TEXT REFERENCES users(id) ON DELETE SET NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_club_tab_table_open ON club_tabs(club_id, table_number) WHERE status = 'open' AND kind = 'table';
+CREATE UNIQUE INDEX IF NOT EXISTS uq_club_tab_booking ON club_tabs(club_id, booking_group_id) WHERE booking_group_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_club_tabs_open ON club_tabs(club_id) WHERE status = 'open';
+CREATE TABLE IF NOT EXISTS club_tab_items (
+  id         TEXT PRIMARY KEY,
+  tab_id     TEXT NOT NULL REFERENCES club_tabs(id) ON DELETE CASCADE,
+  club_id    TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  product_id TEXT REFERENCES club_products(id) ON DELETE SET NULL,
+  name       TEXT NOT NULL,
+  unit_price NUMERIC(12,2) NOT NULL CHECK (unit_price >= 0),
+  qty        INT NOT NULL CHECK (qty > 0),
+  extras     JSONB NOT NULL DEFAULT '[]',
+  removals   JSONB NOT NULL DEFAULT '[]',
+  note       TEXT,
+  line_total NUMERIC(12,2) NOT NULL CHECK (line_total >= 0),
+  unlisted   BOOLEAN NOT NULL DEFAULT false,
+  kitchen    TEXT CHECK (kitchen IN ('pending', 'delivered')),
+  added_by   TEXT REFERENCES users(id) ON DELETE SET NULL,
+  added_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  voided_at  TIMESTAMPTZ,
+  voided_by  TEXT REFERENCES users(id) ON DELETE SET NULL
+);
+CREATE INDEX IF NOT EXISTS idx_club_tab_items_tab ON club_tab_items(tab_id);
+CREATE INDEX IF NOT EXISTS idx_club_tab_items_kitchen ON club_tab_items(club_id) WHERE kitchen = 'pending' AND voided_at IS NULL;

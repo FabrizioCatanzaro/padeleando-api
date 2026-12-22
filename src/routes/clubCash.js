@@ -6,6 +6,7 @@ import { requireClubCash, requireClubCashWrite } from '../middleware/access.js';
 import { parseOpen, parseMovement, expectedByMethod, closeSummary, parseClientId, parseQueuedAt } from '../lib/cashRegister.js';
 import { loadShop } from './clubShop.js';
 import { parseSale } from '../lib/clubSales.js';
+import { openTabsQuery, shapeTab } from './clubBar.js';
 
 const router = Router();
 const money = (v) => (v == null ? null : Number(v));
@@ -38,6 +39,7 @@ function cashQueries(sql, clubId) {
       WHERE club_id = ${clubId} AND active AND track_stock AND (stock_qty <= 0 OR (stock_min IS NOT NULL AND stock_qty < stock_min))
       ORDER BY stock_qty, lower(name) LIMIT 6
     `,
+    openTabsQuery(sql, clubId),
   ]);
 }
 
@@ -48,7 +50,7 @@ export async function loadCash(sql, clubId) {
     await loadShop(sql, clubId);
     rows = await cashQueries(sql, clubId);
   }
-  const [registers, methods, movements, lowStock] = rows;
+  const [registers, methods, movements, lowStock, tabs] = rows;
   const mv = movements.map((m) => ({ ...m, amount: money(m.amount) }));
   return {
     registers: registers.map((r) => {
@@ -64,6 +66,7 @@ export async function loadCash(sql, clubId) {
     }),
     payment_methods: methods,
     low_stock: lowStock,
+    open_tabs: tabs.map(shapeTab),
   };
 }
 
