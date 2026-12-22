@@ -18,12 +18,12 @@ export const plansWith = (role) => PAID_PLANS.filter((p) => ROLES[p].includes(ro
 export const PLAYER_PLANS    = plansWith('jugador');
 export const ORGANIZER_PLANS = plansWith('organizador');
 
-export const CLUB_PLAN_ENABLED = false;
+export const CLUB_PLAN_ENABLED = true;
 export const CLUB_MIN_PRICE    = 30000;
 
+// El plan Club no se compra en la app: el dueño lo pide y el admin carga el abono.
 export function isPurchasable(plan) {
-  if (!PLANS.includes(plan)) return false;
-  return plan !== 'club' || CLUB_PLAN_ENABLED;
+  return PLANS.includes(plan) && plan !== 'club';
 }
 
 export function mpPlanEnvKey(plan, billing) {

@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { getDb, withTransaction } from '../db.js';
 import { uid } from '../uid.js';
 import { requireAuth } from '../middleware/auth.js';
-import { requireClubManage, requireClubShopRead, requireClubCatalog } from '../middleware/access.js';
+import { requireClubShopRead, requireClubCatalog, requireClubShopConfig } from '../middleware/access.js';
 import { uploadClubPhoto } from '../middleware/upload.js';
 import { uploadBuffer, deleteByPublicId } from '../lib/cloudinary.js';
 import { DEFAULT_REGISTERS, DEFAULT_PAYMENT_METHODS, DEFAULT_CATEGORIES, parseShopConfig, parseProduct } from '../lib/clubShop.js';
@@ -96,7 +96,7 @@ async function upsertList(client, { table, cols, types, rows, clubId, onMissing 
 }
 
 // PUT /api/clubs/:id/shop/config: cajas, medios de pago, categorías, adicionales y bar, todo junto
-router.put('/clubs/:id/shop/config', requireAuth, requireClubManage, async (req, res, next) => {
+router.put('/clubs/:id/shop/config', requireAuth, requireClubShopConfig, async (req, res, next) => {
   try {
     const clubId = req.params.id;
     const sql = getDb();

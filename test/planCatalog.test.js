@@ -19,7 +19,7 @@ test('listas para SQL por rol', () => {
   assert.deepEqual(ORGANIZER_PLANS.sort(), ['club', 'combo', 'organizador', 'premium']);
 });
 
-test('club no se vende mientras el plan está apagado; premium tampoco', () => {
+test('club no se vende en la app (lo da el admin); premium tampoco', () => {
   assert.equal(isPurchasable('jugador_plus'), true);
   assert.equal(isPurchasable('combo'), true);
   assert.equal(isPurchasable('club'), false);

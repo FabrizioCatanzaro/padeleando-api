@@ -397,7 +397,8 @@ ALTER TABLE IF EXISTS notifications ADD CONSTRAINT notifications_type_check
                   'friendly_added','friendly_joined','friendly_left','friendly_removed','friendly_full',
                   'friendly_updated','friendly_proposal','friendly_confirmed','friendly_cancelled','friendly_reminder',
                   'registration_refund_failed','commission_due','club_tournament_signup','join_request_decided',
-                  'club_staff_invite','club_staff_joined','fixed_turn_created','fixed_turn_absence'));
+                  'club_staff_invite','club_staff_joined','fixed_turn_created','fixed_turn_absence',
+                  'club_trial_ending','club_plan_request','club_plan_granted'));
 
 -- Broadcasts de admin: lista de destinatarios cuando target = 'user' (varios usuarios).
 -- La tabla vive en migration_admin_broadcasts.sql; el IF EXISTS evita fallar si aún no se creó.
@@ -1341,3 +1342,55 @@ ALTER TABLE club_sales ADD COLUMN IF NOT EXISTS client_id TEXT;
 ALTER TABLE club_cash_movements ADD COLUMN IF NOT EXISTS client_id TEXT;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_club_sales_client ON club_sales(club_id, client_id) WHERE client_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_cash_movements_client ON club_cash_movements(club_id, client_id) WHERE client_id IS NOT NULL;
+
+-- Etapa C · plan Club: 30 días de prueba la primera vez que una cuenta es dueña verificada de un club
+ALTER TABLE users ADD COLUMN IF NOT EXISTS club_trial_ends_at TIMESTAMPTZ;
+
+CREATE OR REPLACE FUNCTION start_club_trial() RETURNS trigger AS $$
+BEGIN
+  IF NEW.owner_id IS NOT NULL AND (TG_OP = 'INSERT' OR NEW.owner_id IS DISTINCT FROM OLD.owner_id) THEN
+    UPDATE users SET club_trial_ends_at = NOW() + INTERVAL '30 days'
+    WHERE id = NEW.owner_id AND club_trial_ends_at IS NULL;
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS trg_start_club_trial ON clubs;
+CREATE TRIGGER trg_start_club_trial AFTER INSERT OR UPDATE OF owner_id ON clubs
+  FOR EACH ROW EXECUTE FUNCTION start_club_trial();
+
+UPDATE users SET club_trial_ends_at = NOW() + INTERVAL '30 days'
+WHERE club_trial_ends_at IS NULL AND id IN (SELECT owner_id FROM clubs WHERE owner_id IS NOT NULL);
+
+-- El plan pago del dueño: suscripción club activa y vigente
+CREATE OR REPLACE FUNCTION club_plan_paid(owner TEXT) RETURNS boolean AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM subscriptions s
+    WHERE s.user_id = owner AND s.plan = 'club' AND s.status = 'active'
+      AND (s.ends_at IS NULL OR s.ends_at > NOW())
+  )
+$$ LANGUAGE sql STABLE;
+
+-- Plan pago o prueba vigente
+CREATE OR REPLACE FUNCTION club_plan_active(owner TEXT) RETURNS boolean AS $$
+  SELECT owner IS NOT NULL AND (
+    club_plan_paid(owner)
+    OR EXISTS (SELECT 1 FROM users u WHERE u.id = owner AND u.club_trial_ends_at > NOW())
+  )
+$$ LANGUAGE sql STABLE;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_club_trial_ending ON notifications(user_id, body) WHERE type = 'club_trial_ending';
+
+-- El dueño pide el plan Club; el admin lo contacta y le da el plan a mano
+CREATE TABLE IF NOT EXISTS club_plan_requests (
+  id          TEXT PRIMARY KEY,
+  club_id     TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  phone       TEXT,
+  note        TEXT,
+  status      TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'done', 'dismissed')),
+  handled_by  TEXT REFERENCES users(id) ON DELETE SET NULL,
+  handled_at  TIMESTAMPTZ,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_club_plan_request_open ON club_plan_requests(club_id) WHERE status = 'pending';

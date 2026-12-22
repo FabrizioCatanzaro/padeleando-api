@@ -23,3 +23,14 @@ export function clubAccess(ctx, perm) {
 
 /** "Reservas, Caja y bar" */
 export const permsText = (perms) => perms.map((p) => STAFF_PERM_LABEL[p]).filter(Boolean).join(', ');
+
+/**
+ * Lo que el plan Club cierra cuando el dueño no lo tiene: los encargados dejan de entrar
+ * y las áreas pagas quedan para ver, no para cargar. Devuelve el error o null.
+ */
+export function clubPlanBlock(ctx, { needsPlan = false, enabled = CLUB_PLAN_ENABLED } = {}) {
+  if (!enabled || ctx?.club_plan) return null;
+  if (!ctx?.is_owner && !ctx?.is_admin) return { code: 'club_plan', error: 'Los encargados son del plan Club. Pedile al dueño que lo active.' };
+  if (needsPlan) return { code: 'club_plan', error: 'La caja, el bar y el stock son del plan Club.' };
+  return null;
+}

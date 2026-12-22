@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { getDb, withTransaction } from '../db.js';
 import { uid } from '../uid.js';
 import { requireAuth } from '../middleware/auth.js';
-import { requireClubCash } from '../middleware/access.js';
+import { requireClubCash, requireClubCashWrite } from '../middleware/access.js';
 import { parseOpen, parseMovement, expectedByMethod, closeSummary, parseClientId, parseQueuedAt } from '../lib/cashRegister.js';
 import { loadShop } from './clubShop.js';
 import { parseSale } from '../lib/clubSales.js';
@@ -74,7 +74,7 @@ router.get('/clubs/:id/cash', requireAuth, requireClubCash, async (req, res, nex
 });
 
 // POST /api/clubs/:id/cash/open: abre un turno con su fondo en efectivo
-router.post('/clubs/:id/cash/open', requireAuth, requireClubCash, async (req, res, next) => {
+router.post('/clubs/:id/cash/open', requireAuth, requireClubCashWrite, async (req, res, next) => {
   try {
     const { opening_float, error } = parseOpen(req.body);
     if (error) return res.status(400).json({ error });
@@ -99,7 +99,7 @@ router.post('/clubs/:id/cash/open', requireAuth, requireClubCash, async (req, re
 });
 
 // POST /api/clubs/:id/cash/movements: ingreso o egreso a mano en un turno abierto
-router.post('/clubs/:id/cash/movements', requireAuth, requireClubCash, async (req, res, next) => {
+router.post('/clubs/:id/cash/movements', requireAuth, requireClubCashWrite, async (req, res, next) => {
   try {
     const sql = getDb();
     const clubId = req.params.id;
@@ -160,7 +160,7 @@ router.post('/clubs/:id/cash/sessions/:sessionId/close', requireAuth, requireClu
 });
 
 // POST /api/clubs/:id/cash/sales: venta de mostrador cobrada en un turno abierto
-router.post('/clubs/:id/cash/sales', requireAuth, requireClubCash, async (req, res, next) => {
+router.post('/clubs/:id/cash/sales', requireAuth, requireClubCashWrite, async (req, res, next) => {
   try {
     const sql = getDb();
     const clubId = req.params.id;

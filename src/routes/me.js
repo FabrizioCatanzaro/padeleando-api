@@ -90,6 +90,7 @@ router.get('/summary', requireAuth, async (req, res, next) => {
           (SELECT CASE WHEN u.role = 'admin' THEN (
              (SELECT COUNT(*) FROM club_requests WHERE status = 'pending')
              + (SELECT COUNT(*) FROM club_claims WHERE status = 'pending')
+             + (SELECT COUNT(*) FROM club_plan_requests WHERE status = 'pending')
              + (SELECT COUNT(DISTINCT tournament_id) FROM tournament_registrations WHERE payment_status = 'refund_failed')
              + (SELECT COUNT(*) FROM commission_settlements WHERE status = 'pending' AND due_at <= NOW() AND amount > credit_applied))::int END
            FROM users u WHERE u.id = ${me}) AS admin_pending

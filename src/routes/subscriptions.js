@@ -92,6 +92,7 @@ export async function getActiveSubscription(sql, userId) {
     id: sub.id, plan: sub.plan, roles: rolesOf(sub.plan), billing_period: sub.billing_period, status: 'active',
     amount: sub.amount == null ? null : Number(sub.amount),
     cancel_at_period_end: sub.cancel_at_period_end, starts_at: sub.starts_at, plan_ends_at: sub.plan_ends_at,
+    managed: !sub.mp_preapproval_id,
   };
 }
 

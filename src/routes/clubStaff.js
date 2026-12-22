@@ -4,11 +4,10 @@ import { getDb } from '../db.js';
 import { uid } from '../uid.js';
 import { requireAuth } from '../middleware/auth.js';
 import { requireClubManage } from '../middleware/access.js';
-import { CLUB_PLAN_ENABLED, plansWith } from '../lib/planCatalog.js';
+import { CLUB_PLAN_ENABLED } from '../lib/planCatalog.js';
 import { parsePerms, canHaveStaff, permsText } from '../lib/clubStaff.js';
 
 const router = Router();
-const CLUB_PLANS = plansWith('club');
 
 const genToken  = () => randomBytes(24).toString('hex');
 const hashToken = (token) => createHash('sha256').update(token).digest('hex');
@@ -25,10 +24,7 @@ async function findUser(sql, identifier) {
 }
 
 const ownerHasClubPlan = (sql, clubId) => sql`
-  SELECT (${CLUB_PLAN_ENABLED}::boolean AND EXISTS (
-    SELECT 1 FROM subscriptions s JOIN clubs c ON c.owner_id = s.user_id
-    WHERE c.id = ${clubId} AND s.plan = ANY(${CLUB_PLANS}) AND s.status = 'active'
-  )) AS ok
+  SELECT (${CLUB_PLAN_ENABLED}::boolean AND club_plan_active(c.owner_id)) AS ok FROM clubs c WHERE c.id = ${clubId}
 `;
 
 const staffList = (sql, clubId) => Promise.all([
