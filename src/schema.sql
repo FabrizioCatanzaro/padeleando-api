@@ -1520,3 +1520,37 @@ CREATE TABLE IF NOT EXISTS club_stock_moves (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_club_stock_moves_product ON club_stock_moves(product_id, created_at DESC);
+
+-- Etapa C · cuenta corriente de clientes: lo cargado a cuenta y los pagos
+CREATE TABLE IF NOT EXISTS club_customers (
+  id           TEXT PRIMARY KEY,
+  club_id      TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  name         TEXT NOT NULL,
+  phone        TEXT,
+  note         TEXT,
+  credit_limit NUMERIC(12,2) CHECK (credit_limit > 0),
+  active       BOOLEAN NOT NULL DEFAULT true,
+  created_by   TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_club_customer_name ON club_customers(club_id, lower(name)) WHERE active;
+CREATE TABLE IF NOT EXISTS club_customer_moves (
+  id          TEXT PRIMARY KEY,
+  club_id     TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  customer_id TEXT NOT NULL REFERENCES club_customers(id) ON DELETE CASCADE,
+  kind        TEXT NOT NULL CHECK (kind IN ('charge', 'payment')),
+  amount      NUMERIC(12,2) NOT NULL CHECK (amount > 0),
+  session_id  TEXT REFERENCES club_cash_sessions(id) ON DELETE SET NULL,
+  movement_id TEXT REFERENCES club_cash_movements(id) ON DELETE SET NULL,
+  ref_type    TEXT,
+  ref_id      TEXT,
+  note        TEXT,
+  label       TEXT,
+  client_id   TEXT,
+  created_by  TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_club_customer_moves_customer ON club_customer_moves(customer_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_club_customer_moves_ref ON club_customer_moves(ref_type, ref_id) WHERE ref_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_club_customer_moves_session ON club_customer_moves(session_id) WHERE session_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_club_customer_moves_client ON club_customer_moves(club_id, client_id) WHERE client_id IS NOT NULL;

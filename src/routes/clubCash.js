@@ -7,6 +7,8 @@ import { parseOpen, parseMovement, expectedByMethod, closeSummary, parseClientId
 import { loadShop } from './clubShop.js';
 import { parseSale } from '../lib/clubSales.js';
 import { kitchenFlags } from '../lib/courtTabs.js';
+import { splitAccount } from '../lib/clubCustomers.js';
+import { chargeCustomer, customersQuery, shapeCustomer } from './clubCustomers.js';
 import { openTabsQuery, shapeTab, ensureCourtTabs } from './clubBar.js';
 
 const router = Router();
@@ -41,6 +43,16 @@ function cashQueries(sql, clubId) {
       ORDER BY stock_qty, lower(name) LIMIT 6
     `,
     openTabsQuery(sql, clubId),
+    sql`
+      SELECT m.id, m.session_id, m.amount, m.note, m.ref_type, m.created_at, c.name AS customer_name, u.name AS created_by_name
+      FROM club_customer_moves m
+      JOIN club_cash_sessions s ON s.id = m.session_id AND s.closed_at IS NULL
+      JOIN club_customers c ON c.id = m.customer_id
+      LEFT JOIN users u ON u.id = m.created_by
+      WHERE m.club_id = ${clubId} AND m.kind = 'charge'
+      ORDER BY m.created_at DESC LIMIT 300
+    `,
+    customersQuery(sql, clubId),
   ]);
 }
 
@@ -51,7 +63,7 @@ export async function loadCash(sql, clubId) {
     await loadShop(sql, clubId);
     rows = await cashQueries(sql, clubId);
   }
-  const [registers, methods, movements, lowStock, tabs] = rows;
+  const [registers, methods, movements, lowStock, tabs, charges, customers] = rows;
   const mv = movements.map((m) => ({ ...m, amount: money(m.amount) }));
   return {
     registers: registers.map((r) => {
@@ -62,12 +74,14 @@ export async function loadCash(sql, clubId) {
         session: r.session_id ? {
           id: r.session_id, opened_at: r.opened_at, opened_by_name: r.opened_by_name, opening_float: money(r.session_float),
           expected: expectedByMethod(own), movements: own,
+          account: charges.filter((c) => c.session_id === r.session_id).map((c) => ({ ...c, amount: money(c.amount) })),
         } : null,
       };
     }),
     payment_methods: methods,
     low_stock: lowStock,
     open_tabs: tabs.map(shapeTab),
+    customers: customers.map(shapeCustomer),
   };
 }
 
@@ -109,7 +123,7 @@ router.post('/clubs/:id/cash/movements', requireAuth, requireClubCashWrite, asyn
   try {
     const sql = getDb();
     const clubId = req.params.id;
-    const methods = await sql`SELECT id FROM club_payment_methods WHERE club_id = ${clubId} AND active`;
+    const methods = await sql`SELECT id FROM club_payment_methods WHERE club_id = ${clubId} AND active AND kind <> 'account'`;
     const { movement: m, error } = parseMovement(req.body, { methodIds: methods.map((x) => x.id) });
     if (error) return res.status(400).json({ error });
     const clientId = parseClientId(req.body?.client_id);
@@ -145,7 +159,7 @@ router.post('/clubs/:id/cash/sessions/:sessionId/close', requireAuth, requireClu
     ]);
     if (!session) return res.status(409).json({ error: 'La caja ya está cerrada' });
     const used = new Set(movements.map((m) => m.method_id));
-    const methodIds = methods.filter((m) => m.active || used.has(m.id)).map((m) => m.id);
+    const methodIds = methods.filter((m) => m.kind !== 'account' && (m.active || used.has(m.id))).map((m) => m.id);
     const cashId = methods.find((m) => m.kind === 'cash')?.id;
     const sum = closeSummary({
       expected: expectedByMethod(movements), counted: req.body?.counted, methodIds,
@@ -177,7 +191,7 @@ router.post('/clubs/:id/cash/sales', requireAuth, requireClubCashWrite, async (r
       sql`SELECT id, register_id FROM club_cash_sessions WHERE id = ${sessionId} AND club_id = ${clubId} AND closed_at IS NULL`,
       sql`SELECT id, name, price, track_stock, register_ids, active, category_id FROM club_products WHERE club_id = ${clubId}`,
       sql`SELECT id, name, price FROM club_extras WHERE club_id = ${clubId} AND active`,
-      sql`SELECT id FROM club_payment_methods WHERE club_id = ${clubId} AND active AND kind <> 'account'`,
+      sql`SELECT id, kind FROM club_payment_methods WHERE club_id = ${clubId} AND active`,
       clientId ? sql`SELECT id, total FROM club_sales WHERE club_id = ${clubId} AND client_id = ${clientId}` : [],
       sql`SELECT id FROM club_product_categories WHERE club_id = ${clubId} AND kitchen`,
       sql`SELECT kitchen_orders FROM clubs WHERE id = ${clubId}`,
@@ -190,6 +204,8 @@ router.post('/clubs/:id/cash/sales', requireAuth, requireClubCashWrite, async (r
       methodIds: methods.map((m) => m.id), registerId: session.register_id,
     });
     if (error) return res.status(code ? 409 : 400).json({ error, code, total });
+    const split = splitAccount(sale.payments, methods.filter((m) => m.kind === 'account').map((m) => m.id));
+    if (split.account && !req.body.customer_id) return res.status(400).json({ error: 'Elegí a qué cliente cargarlo' });
     const kitchen = kitchenFlags(sale.items, req.body.items, { enabled: !!club?.kitchen_orders, kitchenCats: new Set(kitchenCats.map((c) => c.id)), products: productMap });
 
     const saleId = uid();
@@ -198,6 +214,13 @@ router.post('/clubs/:id/cash/sales', requireAuth, requireClubCashWrite, async (r
     stock = await withTransaction(async (client) => {
       const open = await client.query('SELECT opened_at FROM club_cash_sessions WHERE id = $1 AND closed_at IS NULL FOR UPDATE', [session.id]);
       if (!open.rowCount) return null;
+      if (split.account) {
+        const ch = await chargeCustomer(client, {
+          clubId, customerId: req.body.customer_id, amount: split.account, sessionId: session.id,
+          refType: 'sale', refId: saleId, note: sale.summary, userId: req.user.id,
+        });
+        if (ch.error) return { error: ch.error };
+      }
       const at = await client.query(
         `INSERT INTO club_sales (id, club_id, session_id, register_id, total, summary, created_by, client_id, created_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, GREATEST($9::timestamptz, COALESCE($10::timestamptz, NOW())))
@@ -214,7 +237,7 @@ router.post('/clubs/:id/cash/sales', requireAuth, requireClubCashWrite, async (r
         `INSERT INTO club_cash_movements (id, club_id, session_id, kind, method_id, amount, note, ref_type, ref_id, created_by, created_at)
          SELECT x.id, $1, $2, 'sale', x.method_id, x.amount, $3, 'sale', $4, $5, $7
          FROM jsonb_to_recordset($6::jsonb) AS x(id text, method_id text, amount numeric)`,
-        [clubId, session.id, sale.summary, saleId, req.user.id, JSON.stringify(sale.payments.map((p) => ({ ...p, id: uid() }))), at.rows[0].created_at],
+        [clubId, session.id, sale.summary, saleId, req.user.id, JSON.stringify(split.cash.map((p) => ({ ...p, id: uid() }))), at.rows[0].created_at],
       );
       if (!sale.stock.length) return [];
       const r = await client.query(
@@ -231,6 +254,7 @@ router.post('/clubs/:id/cash/sales', requireAuth, requireClubCashWrite, async (r
       return res.json({ ...(await loadCash(sql, clubId)), sale: { id: null, total: sale.total }, stock: [], duplicate: true });
     }
     if (!stock) return res.status(409).json({ error: 'La caja se cerró mientras cobrabas' });
+    if (stock.error) return res.status(409).json({ error: stock.error });
     res.status(201).json({ ...(await loadCash(sql, clubId)), sale: { id: saleId, total: sale.total }, stock });
   } catch (err) { next(err); }
 });

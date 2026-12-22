@@ -389,6 +389,14 @@ Route sizes are uneven on purpose: `groups.js` (~1.2k lines) and `tournaments.js
 - **Bar**: see [Bar del club](#bar-del-club).
 - **Offline queue**: sales and manual movements take `client_id` (`parseClientId`) and `queued_at` (`parseQueuedAt`: not in the future, at most 24 h old). `client_id` is unique per club (`uq_club_sales_client`, `uq_cash_movements_client`): a retry of something already saved answers 200 with `duplicate: true` and the current cash state, never a second charge. `queued_at` becomes `created_at`, never before the session opened. A queued sale whose prices changed still gets 409 `price_changed`.
 
+### Cuenta corriente
+
+- `routes/clubCustomers.js` (mounted at `/api`, `requireClubCash` to read, `requireClubCashWrite` to write), rules in `lib/clubCustomers.js` (tested). Tables `club_customers` (one active name per club, optional `credit_limit`) and `club_customer_moves` (`charge` or `payment`, the session, the cash movement of a payment, `ref_type`/`ref_id` of the sale or tab, the part's `label` and `client_id`).
+- `GET /clubs/:id/customers`: customers with balance (charges minus payments) and last move, `owed`, `account_enabled`, registers with their open session and the methods to pay. `GET .../customers/:cid/moves`, `POST /customers`, `PUT /customers/:cid` (`active: false` closes the account and keeps its history), `POST /customers/:cid/payments` (`parseCustomerPayment`; with a session it is an `in` movement with reason `cuenta` and `ref_type = 'customer'`).
+- **Charging**: the sale and the tab payment accept the active `account` method plus `customer_id`. `splitAccount` separates it: the cash part becomes movements as before and the account part a `charge`, never a cash movement, so the arqueo doesn't count it. `chargeCustomer` locks the customer, checks the limit (`accountChargeError`, 409 with what is left) and inserts the charge first inside the transaction.
+- A tab's paid amount adds its charges (`TAB_PAID`, `openTabsQuery`, `loadTab` lists them as "Cuenta corriente · name"); a duplicate `client_id` is looked up in both tables. Closing a register leaves the `account` method out of the methods to count; manual movements can't use it.
+- `GET /clubs/:id/cash` adds `customers` and, per open session, `account` (the charges made in it); `GET /clubs/:id/bar` adds `customers` and the `account` method.
+
 ### Stock del club
 
 - `routes/clubStock.js` (mounted at `/api`; reads with `requireClubStockRead`, stock or config; writes with `requireClubCatalog`, which needs the Club plan), rules in `lib/clubPurchases.js` (tested). Tables `club_suppliers` (one active name per club: `uq_club_supplier_name`), `club_purchases` (`on_credit`, `movement_id` when paid now), `club_purchase_items`, `club_supplier_payments` and `club_stock_moves` (every adjustment and purchase with its delta and what was left).

@@ -8,10 +8,13 @@ import { parseClientId, parseQueuedAt } from '../lib/cashRegister.js';
 import { tabTotals, tabLabel, parseTabOpen, parseTabPayment, canVoid } from '../lib/clubTabs.js';
 import { dueCourtTabs, kitchenFlags, parsePart, parseSplit } from '../lib/courtTabs.js';
 import { arNow } from '../lib/friendlies.js';
+import { splitAccount } from '../lib/clubCustomers.js';
+import { chargeCustomer, customersQuery, shapeCustomer } from './clubCustomers.js';
 import { addDaysStr } from '../lib/bookingSlots.js';
 import { isoWeekday } from '../lib/bookingPrice.js';
 
 const router = Router();
+const TAB_PAID = "SELECT amount FROM club_cash_movements WHERE ref_type = 'tab' AND ref_id = $1 UNION ALL SELECT amount FROM club_customer_moves WHERE ref_type = 'tab' AND ref_id = $1 AND kind = 'charge'";
 const money = (v) => (v == null ? null : Number(v));
 
 /** Cuentas abiertas con lo consumido y lo cobrado; la usan el bar y la caja. */
@@ -20,7 +23,8 @@ export const openTabsQuery = (sql, clubId) => sql`
          t.court_minutes, t.starts_at, t.split, t.asked_bill, t.opened_at, u.name AS opened_by_name,
          (SELECT COALESCE(SUM(i.line_total), 0) FROM club_tab_items i WHERE i.tab_id = t.id AND i.voided_at IS NULL) AS consumos,
          (SELECT COUNT(*)::int FROM club_tab_items i WHERE i.tab_id = t.id AND i.voided_at IS NULL) AS items,
-         (SELECT COALESCE(SUM(m.amount), 0) FROM club_cash_movements m WHERE m.ref_type = 'tab' AND m.ref_id = t.id) AS paid
+         (SELECT COALESCE(SUM(m.amount), 0) FROM club_cash_movements m WHERE m.ref_type = 'tab' AND m.ref_id = t.id)
+         + (SELECT COALESCE(SUM(c.amount), 0) FROM club_customer_moves c WHERE c.ref_type = 'tab' AND c.ref_id = t.id AND c.kind = 'charge') AS paid
   FROM club_tabs t
   LEFT JOIN users u ON u.id = t.opened_by
   WHERE t.club_id = ${clubId} AND t.status = 'open'
@@ -41,7 +45,7 @@ export function shapeTab(t) {
 }
 
 async function loadBar(sql, clubId) {
-  const [[club], tabs, kitchen, registers, methods] = await Promise.all([
+  const [[club], tabs, kitchen, registers, methods, customers] = await Promise.all([
     sql`SELECT bar_tables, kitchen_orders, court_tabs, light_fee FROM clubs WHERE id = ${clubId}`,
     openTabsQuery(sql, clubId),
     sql`
@@ -60,7 +64,8 @@ async function loadBar(sql, clubId) {
       FROM club_registers r LEFT JOIN club_cash_sessions s ON s.register_id = r.id AND s.closed_at IS NULL
       WHERE r.club_id = ${clubId} AND r.active ORDER BY r.sort_order, r.created_at
     `,
-    sql`SELECT id, kind, name FROM club_payment_methods WHERE club_id = ${clubId} AND active AND kind <> 'account' ORDER BY sort_order, created_at`,
+    sql`SELECT id, kind, name FROM club_payment_methods WHERE club_id = ${clubId} AND active ORDER BY sort_order, created_at`,
+    customersQuery(sql, clubId),
   ]);
   const shaped = tabs.map(shapeTab);
   const byId = new Map(shaped.map((t) => [t.id, t]));
@@ -68,7 +73,7 @@ async function loadBar(sql, clubId) {
     tables: club?.bar_tables ?? 0, kitchen_orders: !!club?.kitchen_orders, court_tabs: !!club?.court_tabs, light_fee: money(club?.light_fee),
     tabs: shaped,
     kitchen: kitchen.map(({ sale_label, ...k }) => ({ ...k, tab_label: sale_label ?? byId.get(k.tab_id)?.label ?? 'Cuenta cerrada' })),
-    registers, payment_methods: methods,
+    registers, payment_methods: methods, customers: customers.map(shapeCustomer),
   };
 }
 
@@ -87,7 +92,15 @@ async function loadTab(sql, clubId, tabId) {
       JOIN club_payment_methods pm ON pm.id = m.method_id
       JOIN club_cash_sessions s ON s.id = m.session_id
       LEFT JOIN users u ON u.id = m.created_by
-      WHERE m.ref_type = 'tab' AND m.ref_id = ${tabId} ORDER BY m.created_at
+      WHERE m.ref_type = 'tab' AND m.ref_id = ${tabId}
+      UNION ALL
+      SELECT c.id, NULL, 'Cuenta corriente · ' || cu.name, c.amount, c.note, c.label, c.created_at, u.name, s.register_id
+      FROM club_customer_moves c
+      JOIN club_customers cu ON cu.id = c.customer_id
+      LEFT JOIN club_cash_sessions s ON s.id = c.session_id
+      LEFT JOIN users u ON u.id = c.created_by
+      WHERE c.ref_type = 'tab' AND c.ref_id = ${tabId} AND c.kind = 'charge'
+      ORDER BY created_at
     `,
   ]);
   if (!tab) return null;
@@ -337,7 +350,7 @@ router.delete('/clubs/:id/bar/tabs/:tabId/items/:itemId', requireAuth, requireCl
       if (!tab.rowCount) return 'closed';
       const [items, pays] = await Promise.all([
         client.query('SELECT id, product_id, qty, line_total, voided_at FROM club_tab_items WHERE tab_id = $1', [tabId]),
-        client.query("SELECT amount FROM club_cash_movements WHERE ref_type = 'tab' AND ref_id = $1", [tabId]),
+        client.query(TAB_PAID, [tabId]),
       ]);
       const item = items.rows.find((i) => i.id === req.params.itemId && !i.voided_at);
       if (!item) return 'missing';
@@ -378,6 +391,7 @@ router.post('/clubs/:id/bar/tabs/:tabId/cancel', requireAuth, requireClubCashWri
       WHERE t.id = ${req.params.tabId} AND t.club_id = ${req.params.id} AND t.status = 'open'
         AND NOT EXISTS (SELECT 1 FROM club_tab_items i WHERE i.tab_id = t.id AND i.voided_at IS NULL)
         AND NOT EXISTS (SELECT 1 FROM club_cash_movements m WHERE m.ref_type = 'tab' AND m.ref_id = t.id)
+        AND NOT EXISTS (SELECT 1 FROM club_customer_moves c WHERE c.ref_type = 'tab' AND c.ref_id = t.id)
       RETURNING t.id
     `;
     if (!row) return res.status(409).json({ error: 'Solo se cierra sin cobrar una cuenta sin consumos ni cobros' });
@@ -395,12 +409,16 @@ router.post('/clubs/:id/bar/tabs/:tabId/payments', requireAuth, requireClubCashW
     const queuedAt = parseQueuedAt(req.body?.queued_at);
     const [[session], methods, [dup]] = await Promise.all([
       sql`SELECT id, opened_at FROM club_cash_sessions WHERE id = ${req.body?.session_id ?? null} AND club_id = ${clubId} AND closed_at IS NULL`,
-      sql`SELECT id FROM club_payment_methods WHERE club_id = ${clubId} AND active AND kind <> 'account'`,
-      clientId ? sql`SELECT 1 FROM club_cash_movements WHERE club_id = ${clubId} AND client_id = ${clientId}` : [],
+      sql`SELECT id, kind FROM club_payment_methods WHERE club_id = ${clubId} AND active`,
+      clientId ? sql`
+        SELECT 1 FROM club_cash_movements WHERE club_id = ${clubId} AND client_id = ${clientId}
+        UNION ALL SELECT 1 FROM club_customer_moves WHERE club_id = ${clubId} AND client_id = ${clientId}
+      ` : [],
     ]);
     if (dup) return res.json({ ...(await both(sql, clubId, tabId)), duplicate: true });
     if (!session) return res.status(409).json({ error: 'Abrí una caja para cobrar' });
     const methodIds = methods.map((m) => m.id);
+    const accountIds = methods.filter((m) => m.kind === 'account').map((m) => m.id);
 
     let result;
     try {
@@ -411,14 +429,22 @@ router.post('/clubs/:id/bar/tabs/:tabId/payments', requireAuth, requireClubCashW
         if (!s.rowCount) return { error: 'La caja se cerró', status: 409 };
         const [items, pays] = await Promise.all([
           client.query('SELECT line_total, voided_at FROM club_tab_items WHERE tab_id = $1', [tabId]),
-          client.query("SELECT amount FROM club_cash_movements WHERE ref_type = 'tab' AND ref_id = $1", [tabId]),
+          client.query(TAB_PAID, [tabId]),
         ]);
         const totals = tabTotals(tab.rows[0], items.rows, pays.rows);
         const pay = parseTabPayment(req.body, { methodIds, remaining: totals.remaining });
         if (pay.error) return { error: pay.error, status: 400 };
         const note = `${tabLabel(tab.rows[0])}${pay.label ? ` · ${pay.label}` : ''}`;
-        const rows = pay.payments.map((p, n) => ({ ...p, id: uid(), client_id: clientId ? (n ? `${clientId}-${n + 1}` : clientId) : null }));
-        await client.query(
+        const split = splitAccount(pay.payments, accountIds);
+        if (split.account) {
+          const ch = await chargeCustomer(client, {
+            clubId, customerId: req.body.customer_id, amount: split.account, sessionId: session.id, refType: 'tab', refId: tabId,
+            note, label: pay.label, clientId: clientId && !split.cash.length ? clientId : clientId ? `${clientId}-cc` : null, userId: req.user.id,
+          });
+          if (ch.error) return { error: ch.error, status: 409 };
+        }
+        const rows = split.cash.map((p, n) => ({ ...p, id: uid(), client_id: clientId ? (n ? `${clientId}-${n + 1}` : clientId) : null }));
+        if (rows.length) await client.query(
           `INSERT INTO club_cash_movements (id, club_id, session_id, kind, method_id, amount, note, reason, ref_type, ref_id, created_by, client_id, created_at)
            SELECT x.id, $1, $2, 'sale', x.method_id, x.amount, $3, $9, 'tab', $4, $5, x.client_id, GREATEST($7::timestamptz, COALESCE($8::timestamptz, NOW()))
            FROM jsonb_to_recordset($6::jsonb) AS x(id text, method_id text, amount numeric, client_id text)`,
