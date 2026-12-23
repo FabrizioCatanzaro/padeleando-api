@@ -5,7 +5,7 @@ import { requireAuth } from '../middleware/auth.js';
 import { requireClubCash, requireClubCashWrite } from '../middleware/access.js';
 import { parseItems } from '../lib/clubSales.js';
 import { parseClientId, parseQueuedAt } from '../lib/cashRegister.js';
-import { tabTotals, tabLabel, parseTabOpen, parseTabPayment, canVoid } from '../lib/clubTabs.js';
+import { tabTotals, tabLabel, parseTabOpen, parseTabPayment, canVoid, MAX_EXTRA_TABLES } from '../lib/clubTabs.js';
 import { dueCourtTabs, kitchenFlags, parsePart, parseSplit } from '../lib/courtTabs.js';
 import { arNow } from '../lib/friendlies.js';
 import { splitAccount } from '../lib/clubCustomers.js';
@@ -248,12 +248,20 @@ router.post('/clubs/:id/bar/tabs', requireAuth, requireClubCashWrite, async (req
     const { tab, error } = parseTabOpen(req.body, { tables: club?.bar_tables ?? 0 });
     if (error) return res.status(400).json({ error });
     const id = uid();
-    const [row] = await sql`
+    const tables = club?.bar_tables ?? 0;
+    const insert = () => sql`
       INSERT INTO club_tabs (id, club_id, kind, table_number, name, opened_by)
-      VALUES (${id}, ${req.params.id}, 'table', ${tab.table_number}, ${tab.name}, ${req.user.id})
+      SELECT ${id}, ${req.params.id}, 'table', n, ${tab.name}, ${req.user.id}
+      FROM (SELECT CASE WHEN ${!!tab.extra}::boolean THEN (
+              SELECT MIN(g) FROM generate_series(${tables + 1}::int, ${tables + MAX_EXTRA_TABLES}::int) g
+              WHERE NOT EXISTS (SELECT 1 FROM club_tabs t WHERE t.club_id = ${req.params.id} AND t.kind = 'table' AND t.status = 'open' AND t.table_number = g)
+            ) ELSE ${tab.table_number}::int END AS n) x
+      WHERE n IS NOT NULL
       ON CONFLICT DO NOTHING RETURNING id
     `;
-    if (!row) return res.status(409).json({ error: `La mesa ${tab.table_number} ya está abierta` });
+    let [row] = await insert();
+    if (!row && tab.extra) [row] = await insert();
+    if (!row) return res.status(409).json({ error: tab.extra ? `Ya hay ${MAX_EXTRA_TABLES} mesas extra abiertas` : `La mesa ${tab.table_number} ya está abierta` });
     res.status(201).json(await both(sql, req.params.id, id));
   } catch (err) { next(err); }
 });
