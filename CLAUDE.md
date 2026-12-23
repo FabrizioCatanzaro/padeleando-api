@@ -135,7 +135,7 @@ Route sizes are uneven on purpose: `groups.js` (~1.2k lines) and `tournaments.js
 
 ### Authentication
 
-- Two cookies, both `httpOnly`: `access_token` (JWT, **1 h**) and `refresh_token` (**3 h**, opaque 40 random bytes). The refresh token is stored **hashed** (`sha256`) in `refresh_tokens` and rotated on every use — the plaintext never touches the database.
+- Two cookies, both `httpOnly`: `access_token` (JWT, **1 h**) and `refresh_token` (**6 h**, opaque 40 random bytes). The refresh token is stored **hashed** (`sha256`) in `refresh_tokens` and rotated on every use — the plaintext never touches the database.
 - `secure` and `sameSite: 'none'` only in production; `lax` in dev.
 - `requireAuth` populates `req.user` from the access token; `optionalAuth` does the same but never rejects — use it on public endpoints that show extra data to a logged-in viewer.
 - `requireAdmin` **re-reads `role` from the database** instead of trusting the JWT, so old tokens issued before the field existed don't grant access.

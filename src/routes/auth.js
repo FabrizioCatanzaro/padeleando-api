@@ -76,6 +76,8 @@ const usernameLimiter = rateLimit({
 });
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+const REFRESH_MS = 6 * 60 * 60 * 1000;
+
 function cookieOpts(maxAge) {
   return {
     httpOnly: true,
@@ -86,24 +88,24 @@ function cookieOpts(maxAge) {
 }
 
 function setAuthCookies(res, user) {
-  // Access token: corta duración (15 min)
+  // Access token: corta duración (1 h)
   const accessToken = jwt.sign(
     { id: user.id, email: user.email, name: user.name, username: user.username },
     SECRET,
     { expiresIn: '1h' }
   );
-  // Refresh token: 3 horas, opaco
+  // Refresh token: 6 horas, opaco
   const refreshToken = crypto.randomBytes(40).toString('hex');
 
   res.cookie('access_token',  accessToken,  cookieOpts(60 * 60 * 1000));
-  res.cookie('refresh_token', refreshToken, cookieOpts(3 * 60 * 60 * 1000));
+  res.cookie('refresh_token', refreshToken, cookieOpts(REFRESH_MS));
 
   return refreshToken;
 }
 
 async function saveRefreshToken(sql, userId, rawToken) {
   const hash      = crypto.createHash('sha256').update(rawToken).digest('hex');
-  const expiresAt = new Date(Date.now() + 3 * 60 * 60 * 1000);
+  const expiresAt = new Date(Date.now() + REFRESH_MS);
   await sql`
     WITH seen AS (UPDATE users SET last_seen_at = NOW() WHERE id = ${userId})
     INSERT INTO refresh_tokens (id, user_id, token_hash, expires_at)
