@@ -1,4 +1,4 @@
-// Comisión del cobro online de inscripciones. Espejo en padeliando/src/utils/commission.js.
+// Comisión del cobro online de inscripciones. Espejo en padeleando/src/utils/commission.js.
 export const RATES = {
   free:        { pct: 0.06, min: 500 },
   organizador: { pct: 0.03, min: 300 },

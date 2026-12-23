@@ -9,6 +9,8 @@ import { FREE_MAX_GROUPS, FREE_TOURNAMENTS_PER_MONTH, FREE_COPAS_PER_MONTH } fro
 import { ORGANIZER_PLANS } from '../lib/planCatalog.js';
 import { normalizeLive } from '../lib/live.js';
 import { missingProfileFields, PROFILE_CHECKLIST, profileZone } from '../lib/profile.js';
+import { parsePlanRequest } from '../lib/clubPlan.js';
+import { uid } from '../uid.js';
 
 const router = Router();
 
@@ -90,6 +92,7 @@ router.get('/summary', requireAuth, async (req, res, next) => {
           (SELECT CASE WHEN u.role = 'admin' THEN (
              (SELECT COUNT(*) FROM club_requests WHERE status = 'pending')
              + (SELECT COUNT(*) FROM club_claims WHERE status = 'pending')
+             + (SELECT COUNT(*) FROM club_plan_requests WHERE status = 'pending')
              + (SELECT COUNT(DISTINCT tournament_id) FROM tournament_registrations WHERE payment_status = 'refund_failed')
              + (SELECT COUNT(*) FROM commission_settlements WHERE status = 'pending' AND due_at <= NOW() AND amount > credit_applied))::int END
            FROM users u WHERE u.id = ${me}) AS admin_pending
@@ -320,6 +323,58 @@ router.get('/tournaments', requireAuth, async (req, res, next) => {
 });
 
 // Organizar: categorías que el usuario gestiona con su cupo del mes, inscripciones por aprobar y su plan.
+// GET /api/me/club-plan: clubes propios, pedido pendiente y estado del plan Club, para la ventana de planes
+router.get('/club-plan', requireAuth, async (req, res, next) => {
+  try {
+    const sql = getDb();
+    const me = req.user.id;
+    const [row] = await sql`
+      SELECT
+        (SELECT COALESCE(json_agg(json_build_object('id', c.id, 'name', c.name) ORDER BY c.created_at), '[]')
+         FROM clubs c WHERE c.owner_id = ${me}) AS clubs,
+        (SELECT row_to_json(x) FROM (
+           SELECT r.created_at, COALESCE(c.name, r.club_name) AS club_name FROM club_plan_requests r
+           LEFT JOIN clubs c ON c.id = r.club_id
+           WHERE r.user_id = ${me} AND r.status = 'pending' ORDER BY r.created_at DESC LIMIT 1) x) AS request,
+        club_plan_paid(${me}) AS paid,
+        (SELECT club_trial_ends_at FROM users WHERE id = ${me}) AS trial_ends_at
+    `;
+    res.json(row);
+  } catch (err) { next(err); }
+});
+
+// POST /api/me/club-plan-request: pide el plan Club, con su club o, si todavía no tiene, con el nombre
+router.post('/club-plan-request', requireAuth, async (req, res, next) => {
+  try {
+    const sql = getDb();
+    const me = req.user.id;
+    const { phone, note, club_name, locality } = parsePlanRequest(req.body);
+    const clubs = await sql`SELECT id, name FROM clubs WHERE owner_id = ${me} ORDER BY created_at`;
+    let club = null;
+    if (req.body?.club_id) {
+      club = clubs.find((c) => c.id === req.body.club_id);
+      if (!club) return res.status(403).json({ error: 'Ese club no es tuyo' });
+    } else if (clubs.length === 1) club = clubs[0];
+    else if (clubs.length > 1) return res.status(400).json({ error: 'Elegí para qué club es el plan' });
+    if (!club && !club_name) return res.status(400).json({ error: 'Contanos cómo se llama tu club' });
+    const [row] = await sql`
+      WITH r AS (
+        INSERT INTO club_plan_requests (id, club_id, user_id, phone, note, club_name, locality)
+        VALUES (${uid()}, ${club?.id ?? null}, ${me}, ${phone}, ${note}, ${club ? null : club_name}, ${club ? null : locality})
+        ON CONFLICT DO NOTHING
+        RETURNING created_at
+      ),
+      n AS (
+        INSERT INTO notifications (id, user_id, type, actor_id, entity_id, body)
+        SELECT substr(md5(random()::text || u.id), 1, 7), u.id, 'club_plan_request', ${me}, ${club?.id ?? null}, ${club?.name ?? club_name}
+        FROM users u, r WHERE u.role = 'admin'
+      )
+      SELECT created_at FROM r
+    `;
+    res.status(201).json({ requested_at: row?.created_at ?? null, duplicate: !row });
+  } catch (err) { next(err); }
+});
+
 router.get('/organize', requireAuth, async (req, res, next) => {
   try {
     const sql = getDb();

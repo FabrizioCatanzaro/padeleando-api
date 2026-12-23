@@ -974,7 +974,7 @@ router.post('/me/avatar', requireAuth, uploadAvatar, async (req, res, next) => {
     `;
 
     const result = await uploadBuffer(req.file.buffer, {
-      folder: 'padeliando/avatars',
+      folder: 'padeleando/avatars',
     });
 
     if (current?.avatar_public_id) {

@@ -397,7 +397,8 @@ ALTER TABLE IF EXISTS notifications ADD CONSTRAINT notifications_type_check
                   'friendly_added','friendly_joined','friendly_left','friendly_removed','friendly_full',
                   'friendly_updated','friendly_proposal','friendly_confirmed','friendly_cancelled','friendly_reminder',
                   'registration_refund_failed','commission_due','club_tournament_signup','join_request_decided',
-                  'club_staff_invite','club_staff_joined','fixed_turn_created','fixed_turn_absence'));
+                  'club_staff_invite','club_staff_joined','fixed_turn_created','fixed_turn_absence',
+                  'club_trial_ending','club_plan_request','club_plan_granted','club_plan_price'));
 
 -- Broadcasts de admin: lista de destinatarios cuando target = 'user' (varios usuarios).
 -- La tabla vive en migration_admin_broadcasts.sql; el IF EXISTS evita fallar si aún no se creó.
@@ -1202,3 +1203,358 @@ CREATE INDEX IF NOT EXISTS idx_bookings_reminder ON bookings(date) WHERE status 
 -- Reservas v2 · el jugador puede dejar de recibir los mails de sus reservas o el recordatorio
 ALTER TABLE users ADD COLUMN IF NOT EXISTS mail_bookings  BOOLEAN NOT NULL DEFAULT true;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS mail_reminders BOOLEAN NOT NULL DEFAULT true;
+
+-- Etapa C · catálogo del club: cajas, medios de pago, categorías, productos y adicionales
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS bar_tables     SMALLINT NOT NULL DEFAULT 6;
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS court_tabs     BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS kitchen_orders BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE clubs ADD COLUMN IF NOT EXISTS shop_seeded    BOOLEAN NOT NULL DEFAULT false;
+CREATE TABLE IF NOT EXISTS club_registers (
+  id            TEXT PRIMARY KEY,
+  club_id       TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  name          TEXT NOT NULL,
+  description   TEXT,
+  opening_float NUMERIC(12,2) NOT NULL DEFAULT 0,
+  is_main       BOOLEAN NOT NULL DEFAULT false,
+  active        BOOLEAN NOT NULL DEFAULT true,
+  sort_order    INT NOT NULL DEFAULT 0,
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_club_registers_club ON club_registers(club_id);
+CREATE TABLE IF NOT EXISTS club_payment_methods (
+  id         TEXT PRIMARY KEY,
+  club_id    TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  kind       TEXT NOT NULL CHECK (kind IN ('cash', 'transfer', 'mercadopago', 'debit', 'credit', 'account', 'other')),
+  name       TEXT NOT NULL,
+  active     BOOLEAN NOT NULL DEFAULT true,
+  sort_order INT NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_club_payment_methods_club ON club_payment_methods(club_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_club_payment_kind ON club_payment_methods(club_id, kind) WHERE kind <> 'other';
+CREATE TABLE IF NOT EXISTS club_product_categories (
+  id         TEXT PRIMARY KEY,
+  club_id    TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  name       TEXT NOT NULL,
+  extras     BOOLEAN NOT NULL DEFAULT false,
+  sort_order INT NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_club_product_categories_club ON club_product_categories(club_id);
+CREATE TABLE IF NOT EXISTS club_products (
+  id              TEXT PRIMARY KEY,
+  club_id         TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  category_id     TEXT REFERENCES club_product_categories(id) ON DELETE SET NULL,
+  name            TEXT NOT NULL,
+  price           NUMERIC(12,2) NOT NULL CHECK (price >= 0),
+  cost            NUMERIC(12,2) CHECK (cost >= 0),
+  photo_url       TEXT,
+  photo_public_id TEXT,
+  track_stock     BOOLEAN NOT NULL DEFAULT false,
+  stock_qty       INT NOT NULL DEFAULT 0,
+  stock_min       INT,
+  register_ids    TEXT[] NOT NULL DEFAULT '{}',
+  active          BOOLEAN NOT NULL DEFAULT true,
+  created_by      TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_club_products_club ON club_products(club_id);
+CREATE TABLE IF NOT EXISTS club_extras (
+  id         TEXT PRIMARY KEY,
+  club_id    TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  name       TEXT NOT NULL,
+  price      NUMERIC(12,2) NOT NULL CHECK (price >= 0),
+  active     BOOLEAN NOT NULL DEFAULT true,
+  sort_order INT NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_club_extras_club ON club_extras(club_id);
+
+-- Etapa C · caja: cada apertura es un turno; los movimientos cuelgan del turno
+CREATE TABLE IF NOT EXISTS club_cash_sessions (
+  id            TEXT PRIMARY KEY,
+  club_id       TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  register_id   TEXT NOT NULL REFERENCES club_registers(id) ON DELETE CASCADE,
+  opened_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  opened_by     TEXT REFERENCES users(id) ON DELETE SET NULL,
+  opening_float NUMERIC(12,2) NOT NULL DEFAULT 0,
+  closed_at     TIMESTAMPTZ,
+  closed_by     TEXT REFERENCES users(id) ON DELETE SET NULL,
+  expected      JSONB,
+  counted       JSONB,
+  difference    NUMERIC(12,2),
+  close_note    TEXT,
+  next_float    NUMERIC(12,2),
+  withdrawn     NUMERIC(12,2)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_cash_session_open ON club_cash_sessions(register_id) WHERE closed_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_cash_sessions_club ON club_cash_sessions(club_id, opened_at DESC);
+CREATE TABLE IF NOT EXISTS club_cash_movements (
+  id         TEXT PRIMARY KEY,
+  club_id    TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  session_id TEXT NOT NULL REFERENCES club_cash_sessions(id) ON DELETE CASCADE,
+  kind       TEXT NOT NULL CHECK (kind IN ('opening', 'in', 'out', 'sale')),
+  method_id  TEXT NOT NULL REFERENCES club_payment_methods(id),
+  amount     NUMERIC(12,2) NOT NULL CHECK (amount >= 0),
+  reason     TEXT,
+  note       TEXT,
+  ref_type   TEXT,
+  ref_id     TEXT,
+  created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_cash_movements_session ON club_cash_movements(session_id, created_at);
+
+-- Etapa C · ventas: cada venta cuelga del turno de caja; sus pagos son movimientos 'sale'
+CREATE TABLE IF NOT EXISTS club_sales (
+  id          TEXT PRIMARY KEY,
+  club_id     TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  session_id  TEXT NOT NULL REFERENCES club_cash_sessions(id) ON DELETE CASCADE,
+  register_id TEXT NOT NULL REFERENCES club_registers(id) ON DELETE CASCADE,
+  total       NUMERIC(12,2) NOT NULL CHECK (total >= 0),
+  summary     TEXT NOT NULL,
+  created_by  TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_club_sales_club ON club_sales(club_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_club_sales_session ON club_sales(session_id);
+CREATE TABLE IF NOT EXISTS club_sale_items (
+  id         TEXT PRIMARY KEY,
+  sale_id    TEXT NOT NULL REFERENCES club_sales(id) ON DELETE CASCADE,
+  club_id    TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  product_id TEXT REFERENCES club_products(id) ON DELETE SET NULL,
+  name       TEXT NOT NULL,
+  unit_price NUMERIC(12,2) NOT NULL CHECK (unit_price >= 0),
+  qty        INT NOT NULL CHECK (qty > 0),
+  extras     JSONB NOT NULL DEFAULT '[]',
+  removals   JSONB NOT NULL DEFAULT '[]',
+  note       TEXT,
+  line_total NUMERIC(12,2) NOT NULL CHECK (line_total >= 0),
+  unlisted   BOOLEAN NOT NULL DEFAULT false,
+  sort_order INT NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_club_sale_items_sale ON club_sale_items(sale_id);
+CREATE INDEX IF NOT EXISTS idx_club_sale_items_product ON club_sale_items(product_id) WHERE product_id IS NOT NULL;
+
+-- Etapa C · cobros encolados sin conexión: el id del celular evita duplicarlos al reintentar
+ALTER TABLE club_sales ADD COLUMN IF NOT EXISTS client_id TEXT;
+ALTER TABLE club_cash_movements ADD COLUMN IF NOT EXISTS client_id TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_club_sales_client ON club_sales(club_id, client_id) WHERE client_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_cash_movements_client ON club_cash_movements(club_id, client_id) WHERE client_id IS NOT NULL;
+
+-- Etapa C · plan Club: 30 días de prueba la primera vez que una cuenta es dueña verificada de un club
+ALTER TABLE users ADD COLUMN IF NOT EXISTS club_trial_ends_at TIMESTAMPTZ;
+
+CREATE OR REPLACE FUNCTION start_club_trial() RETURNS trigger AS $$
+BEGIN
+  IF NEW.owner_id IS NOT NULL AND (TG_OP = 'INSERT' OR NEW.owner_id IS DISTINCT FROM OLD.owner_id) THEN
+    UPDATE users SET club_trial_ends_at = NOW() + INTERVAL '30 days'
+    WHERE id = NEW.owner_id AND club_trial_ends_at IS NULL;
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS trg_start_club_trial ON clubs;
+CREATE TRIGGER trg_start_club_trial AFTER INSERT OR UPDATE OF owner_id ON clubs
+  FOR EACH ROW EXECUTE FUNCTION start_club_trial();
+
+UPDATE users SET club_trial_ends_at = NOW() + INTERVAL '30 days'
+WHERE club_trial_ends_at IS NULL AND id IN (SELECT owner_id FROM clubs WHERE owner_id IS NOT NULL);
+
+-- El plan pago del dueño: suscripción club activa y vigente
+CREATE OR REPLACE FUNCTION club_plan_paid(owner TEXT) RETURNS boolean AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM subscriptions s
+    WHERE s.user_id = owner AND s.plan = 'club' AND s.status = 'active'
+      AND (s.ends_at IS NULL OR s.ends_at > NOW())
+  )
+$$ LANGUAGE sql STABLE;
+
+-- Plan pago o prueba vigente
+CREATE OR REPLACE FUNCTION club_plan_active(owner TEXT) RETURNS boolean AS $$
+  SELECT owner IS NOT NULL AND (
+    club_plan_paid(owner)
+    OR EXISTS (SELECT 1 FROM users u WHERE u.id = owner AND u.club_trial_ends_at > NOW())
+  )
+$$ LANGUAGE sql STABLE;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_club_trial_ending ON notifications(user_id, body) WHERE type = 'club_trial_ending';
+
+-- El dueño pide el plan Club; el admin lo contacta y le da el plan a mano
+CREATE TABLE IF NOT EXISTS club_plan_requests (
+  id          TEXT PRIMARY KEY,
+  club_id     TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  phone       TEXT,
+  note        TEXT,
+  status      TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'done', 'dismissed')),
+  handled_by  TEXT REFERENCES users(id) ON DELETE SET NULL,
+  handled_at  TIMESTAMPTZ,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_club_plan_request_open ON club_plan_requests(club_id) WHERE status = 'pending';
+
+-- Pedido del plan Club de alguien que todavía no tiene club en Padeleando
+ALTER TABLE club_plan_requests ALTER COLUMN club_id DROP NOT NULL;
+ALTER TABLE club_plan_requests ADD COLUMN IF NOT EXISTS club_name TEXT;
+ALTER TABLE club_plan_requests ADD COLUMN IF NOT EXISTS locality TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_club_plan_request_user_open ON club_plan_requests(user_id) WHERE status = 'pending' AND club_id IS NULL;
+
+-- Etapa C2 · cuentas del bar: una por mesa abierta o por reserva; los cobros son movimientos 'sale' con ref_type 'tab'
+CREATE TABLE IF NOT EXISTS club_tabs (
+  id               TEXT PRIMARY KEY,
+  club_id          TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  kind             TEXT NOT NULL CHECK (kind IN ('table', 'court')),
+  table_number     INT,
+  name             TEXT,
+  booking_group_id TEXT,
+  court_label      TEXT,
+  court_amount     NUMERIC(12,2),
+  status           TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'closed', 'cancelled')),
+  asked_bill       BOOLEAN NOT NULL DEFAULT false,
+  opened_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  opened_by        TEXT REFERENCES users(id) ON DELETE SET NULL,
+  closed_at        TIMESTAMPTZ,
+  closed_by        TEXT REFERENCES users(id) ON DELETE SET NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_club_tab_table_open ON club_tabs(club_id, table_number) WHERE status = 'open' AND kind = 'table';
+CREATE UNIQUE INDEX IF NOT EXISTS uq_club_tab_booking ON club_tabs(club_id, booking_group_id) WHERE booking_group_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_club_tabs_open ON club_tabs(club_id) WHERE status = 'open';
+CREATE TABLE IF NOT EXISTS club_tab_items (
+  id         TEXT PRIMARY KEY,
+  tab_id     TEXT NOT NULL REFERENCES club_tabs(id) ON DELETE CASCADE,
+  club_id    TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  product_id TEXT REFERENCES club_products(id) ON DELETE SET NULL,
+  name       TEXT NOT NULL,
+  unit_price NUMERIC(12,2) NOT NULL CHECK (unit_price >= 0),
+  qty        INT NOT NULL CHECK (qty > 0),
+  extras     JSONB NOT NULL DEFAULT '[]',
+  removals   JSONB NOT NULL DEFAULT '[]',
+  note       TEXT,
+  line_total NUMERIC(12,2) NOT NULL CHECK (line_total >= 0),
+  unlisted   BOOLEAN NOT NULL DEFAULT false,
+  kitchen    TEXT CHECK (kitchen IN ('pending', 'delivered')),
+  added_by   TEXT REFERENCES users(id) ON DELETE SET NULL,
+  added_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  voided_at  TIMESTAMPTZ,
+  voided_by  TEXT REFERENCES users(id) ON DELETE SET NULL
+);
+CREATE INDEX IF NOT EXISTS idx_club_tab_items_tab ON club_tab_items(tab_id);
+CREATE INDEX IF NOT EXISTS idx_club_tab_items_kitchen ON club_tab_items(club_id) WHERE kitchen = 'pending' AND voided_at IS NULL;
+
+-- Etapa C · cocina por categoría, comandas de mostrador, cuenta de la cancha y división por consumo
+ALTER TABLE club_product_categories ADD COLUMN IF NOT EXISTS kitchen BOOLEAN;
+UPDATE club_product_categories SET kitchen = extras WHERE kitchen IS NULL;
+ALTER TABLE club_product_categories ALTER COLUMN kitchen SET DEFAULT false;
+ALTER TABLE club_product_categories ALTER COLUMN kitchen SET NOT NULL;
+ALTER TABLE club_sale_items ADD COLUMN IF NOT EXISTS kitchen TEXT CHECK (kitchen IN ('pending', 'delivered'));
+CREATE INDEX IF NOT EXISTS idx_club_sale_items_kitchen ON club_sale_items(club_id) WHERE kitchen = 'pending';
+ALTER TABLE club_tabs ADD COLUMN IF NOT EXISTS fixed_turn_id TEXT REFERENCES club_fixed_turns(id) ON DELETE SET NULL;
+ALTER TABLE club_tabs ADD COLUMN IF NOT EXISTS turn_date     DATE;
+ALTER TABLE club_tabs ADD COLUMN IF NOT EXISTS starts_at     TIMESTAMPTZ;
+ALTER TABLE club_tabs ADD COLUMN IF NOT EXISTS court_minutes INT;
+ALTER TABLE club_tabs ADD COLUMN IF NOT EXISTS split         JSONB;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_club_tab_fixed ON club_tabs(club_id, fixed_turn_id, turn_date) WHERE fixed_turn_id IS NOT NULL;
+ALTER TABLE club_tab_items ADD COLUMN IF NOT EXISTS part TEXT;
+
+-- Etapa C · stock: ajustes con motivo, proveedores, compras y pagos a proveedores
+CREATE TABLE IF NOT EXISTS club_suppliers (
+  id         TEXT PRIMARY KEY,
+  club_id    TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  name       TEXT NOT NULL,
+  contact    TEXT,
+  note       TEXT,
+  active     BOOLEAN NOT NULL DEFAULT true,
+  created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_club_supplier_name ON club_suppliers(club_id, lower(name)) WHERE active;
+CREATE TABLE IF NOT EXISTS club_purchases (
+  id          TEXT PRIMARY KEY,
+  club_id     TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  supplier_id TEXT REFERENCES club_suppliers(id) ON DELETE SET NULL,
+  date        DATE NOT NULL,
+  total       NUMERIC(12,2) NOT NULL CHECK (total >= 0),
+  units       INT NOT NULL DEFAULT 0,
+  on_credit   BOOLEAN NOT NULL,
+  movement_id TEXT REFERENCES club_cash_movements(id) ON DELETE SET NULL,
+  note        TEXT,
+  created_by  TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_club_purchases_club ON club_purchases(club_id, date DESC);
+CREATE INDEX IF NOT EXISTS idx_club_purchases_supplier ON club_purchases(supplier_id) WHERE supplier_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS club_purchase_items (
+  id          TEXT PRIMARY KEY,
+  purchase_id TEXT NOT NULL REFERENCES club_purchases(id) ON DELETE CASCADE,
+  club_id     TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  product_id  TEXT REFERENCES club_products(id) ON DELETE SET NULL,
+  name        TEXT NOT NULL,
+  qty         INT NOT NULL CHECK (qty > 0),
+  unit_cost   NUMERIC(12,2) NOT NULL CHECK (unit_cost >= 0),
+  line_total  NUMERIC(12,2) NOT NULL CHECK (line_total >= 0)
+);
+CREATE INDEX IF NOT EXISTS idx_club_purchase_items_purchase ON club_purchase_items(purchase_id);
+CREATE TABLE IF NOT EXISTS club_supplier_payments (
+  id          TEXT PRIMARY KEY,
+  club_id     TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  supplier_id TEXT NOT NULL REFERENCES club_suppliers(id) ON DELETE CASCADE,
+  amount      NUMERIC(12,2) NOT NULL CHECK (amount > 0),
+  movement_id TEXT REFERENCES club_cash_movements(id) ON DELETE SET NULL,
+  note        TEXT,
+  created_by  TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_club_supplier_payments_supplier ON club_supplier_payments(supplier_id);
+CREATE TABLE IF NOT EXISTS club_stock_moves (
+  id         TEXT PRIMARY KEY,
+  club_id    TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  product_id TEXT NOT NULL REFERENCES club_products(id) ON DELETE CASCADE,
+  delta      INT NOT NULL,
+  qty_after  INT NOT NULL,
+  reason     TEXT NOT NULL CHECK (reason IN ('rotura', 'vencimiento', 'consumo', 'conteo', 'otro', 'compra')),
+  ref_id     TEXT,
+  note       TEXT,
+  created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_club_stock_moves_product ON club_stock_moves(product_id, created_at DESC);
+
+-- Etapa C · cuenta corriente de clientes: lo cargado a cuenta y los pagos
+CREATE TABLE IF NOT EXISTS club_customers (
+  id           TEXT PRIMARY KEY,
+  club_id      TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  name         TEXT NOT NULL,
+  phone        TEXT,
+  note         TEXT,
+  credit_limit NUMERIC(12,2) CHECK (credit_limit > 0),
+  active       BOOLEAN NOT NULL DEFAULT true,
+  created_by   TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_club_customer_name ON club_customers(club_id, lower(name)) WHERE active;
+CREATE TABLE IF NOT EXISTS club_customer_moves (
+  id          TEXT PRIMARY KEY,
+  club_id     TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  customer_id TEXT NOT NULL REFERENCES club_customers(id) ON DELETE CASCADE,
+  kind        TEXT NOT NULL CHECK (kind IN ('charge', 'payment')),
+  amount      NUMERIC(12,2) NOT NULL CHECK (amount > 0),
+  session_id  TEXT REFERENCES club_cash_sessions(id) ON DELETE SET NULL,
+  movement_id TEXT REFERENCES club_cash_movements(id) ON DELETE SET NULL,
+  ref_type    TEXT,
+  ref_id      TEXT,
+  note        TEXT,
+  label       TEXT,
+  client_id   TEXT,
+  created_by  TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_club_customer_moves_customer ON club_customer_moves(customer_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_club_customer_moves_ref ON club_customer_moves(ref_type, ref_id) WHERE ref_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_club_customer_moves_session ON club_customer_moves(session_id) WHERE session_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_club_customer_moves_client ON club_customer_moves(club_id, client_id) WHERE client_id IS NOT NULL;
+
+-- Reportes · costo de cada producto al venderlo, para la ganancia
+ALTER TABLE club_sale_items ADD COLUMN IF NOT EXISTS unit_cost NUMERIC(12,2);
+ALTER TABLE club_tab_items ADD COLUMN IF NOT EXISTS unit_cost NUMERIC(12,2);

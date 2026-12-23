@@ -11,7 +11,7 @@
 // Las consultas van escritas enteras y no compuestas por fragmentos: el driver
 // HTTP de Neon parametriza todo lo que se interpola en el template, así que un
 // fragmento anidado viajaría como valor y no como SQL.
-import { clubAccess } from '../lib/clubStaff.js';
+import { clubAccess, clubPlanBlock } from '../lib/clubStaff.js';
 import { getDb } from '../db.js';
 
 // runQuery(sql, resourceId, userId) debe devolver como mínimo
@@ -115,7 +115,7 @@ export const requirePairManage = makeManageGuard(
 );
 
 // Clubes: el dueño, el admin y los encargados con el permiso del área, en una sola consulta
-const clubGuard = (perm, adminOnlyWithoutOwner) => async (req, res, next) => {
+const clubGuard = (perm, adminOnlyWithoutOwner, { needsPlan = false } = {}) => async (req, res, next) => {
   try {
     const userId = req.user?.id;
     if (!userId) return res.status(401).json({ error: 'No autenticado' });
@@ -127,13 +127,16 @@ const clubGuard = (perm, adminOnlyWithoutOwner) => async (req, res, next) => {
       SELECT c.id AS club_id, c.owner_id, c.name,
              (c.owner_id = ${userId}) AS is_owner,
              (u.role = 'admin' AND (${!adminOnlyWithoutOwner} OR c.owner_id IS NULL)) AS is_admin,
-             (SELECT cs.perms FROM club_staff cs WHERE cs.club_id = c.id AND cs.user_id = ${userId}) AS perms
+             (SELECT cs.perms FROM club_staff cs WHERE cs.club_id = c.id AND cs.user_id = ${userId}) AS perms,
+             club_plan_active(c.owner_id) AS club_plan
       FROM clubs c
       JOIN users u ON u.id = ${userId}
       WHERE c.id = ${clubId}
     `;
     if (!ctx) return res.status(404).json({ error: 'Club no encontrado' });
     if (!clubAccess(ctx, perm)) return res.status(403).json({ error: 'Sin permiso' });
+    const block = clubPlanBlock(ctx, { needsPlan });
+    if (block) return res.status(403).json(block);
 
     req.accessCtx = ctx;
     next();
@@ -148,3 +151,21 @@ export const requireClubBookingManage = clubGuard('reservas', true);
 
 // Mercado Pago del club: solo el dueño o un admin
 export const requireClubOwner = clubGuard(null, false);
+
+// Catálogo del club: lo ve quien vende o maneja stock, lo edita quien maneja stock o la configuración
+export const requireClubShopRead = clubGuard(['caja', 'stock', 'config'], false);
+export const requireClubCatalog = clubGuard(['stock', 'config'], false, { needsPlan: true });
+export const requireClubShopConfig = clubGuard('config', false, { needsPlan: true });
+
+// Compras y proveedores: los ve y los carga quien maneja stock o la configuración
+export const requireClubStockRead = clubGuard(['stock', 'config'], false);
+
+// Caja: verla y cerrarla queda siempre; abrir, cobrar, ingresos y egresos piden el plan Club
+export const requireClubCash = clubGuard('caja', false);
+export const requireClubCashWrite = clubGuard('caja', false, { needsPlan: true });
+
+// Estadísticas de ocupación: plan Club
+export const requireClubStats = clubGuard('reservas', true, { needsPlan: true });
+
+// Reportes de ventas, ocupación y caja: plan Club
+export const requireClubReports = clubGuard('reportes', false, { needsPlan: true });

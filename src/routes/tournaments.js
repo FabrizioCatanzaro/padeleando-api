@@ -763,7 +763,7 @@ router.post('/:id/flyer', requireAuth, requireTournamentManage, uploadTournament
     const sql = getDb();
     const [t] = await sql`SELECT id, flyer_public_id FROM tournaments WHERE id = ${req.params.id}`;
     if (!t) return res.status(404).json({ error: 'Torneo no encontrado' });
-    const result = await uploadBuffer(req.file.buffer, { folder: `padeliando/tournaments/${t.id}/flyer` });
+    const result = await uploadBuffer(req.file.buffer, { folder: `padeleando/tournaments/${t.id}/flyer` });
     const [updated] = await sql`
       UPDATE tournaments SET flyer_url = ${result.secure_url}, flyer_public_id = ${result.public_id}
       WHERE id = ${t.id} RETURNING id, flyer_url

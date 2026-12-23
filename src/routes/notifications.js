@@ -113,8 +113,22 @@ router.get('/count', requireAuth, async (req, res, next) => {
         FROM due
         ON CONFLICT (user_id, entity_id, body) WHERE type = 'friendly_reminder' DO NOTHING
         RETURNING 1
+      ),
+      trial AS (
+        SELECT CASE WHEN u.club_trial_ends_at <= NOW() + INTERVAL '1 day' THEN '1' ELSE '7' END AS kind,
+               (SELECT c.id FROM clubs c WHERE c.owner_id = u.id ORDER BY c.created_at LIMIT 1) AS club_id
+        FROM users u
+        WHERE u.id = ${req.user.id} AND u.club_trial_ends_at > NOW() AND u.club_trial_ends_at <= NOW() + INTERVAL '7 days'
+          AND NOT club_plan_paid(u.id) AND EXISTS (SELECT 1 FROM clubs c WHERE c.owner_id = u.id)
+      ),
+      gen_trial AS (
+        INSERT INTO notifications (id, user_id, type, entity_id, body)
+        SELECT substr(md5(random()::text || t.kind || ${req.user.id}), 1, 7), ${req.user.id}, 'club_trial_ending', t.club_id, t.kind
+        FROM trial t
+        ON CONFLICT (user_id, body) WHERE type = 'club_trial_ending' DO NOTHING
+        RETURNING 1
       )
-      SELECT c.count + (SELECT COUNT(*)::int FROM gen) AS count,
+      SELECT c.count + (SELECT COUNT(*)::int FROM gen) + (SELECT COUNT(*)::int FROM gen_trial) AS count,
              l.id, l.type, l.title, l.body, l.created_at,
              l.actor_username, l.actor_name, l.group_name, l.tournament_name, l.player_name,
              l.registration_reason, l.friendly_date, l.friendly_time, l.friendly_club_name

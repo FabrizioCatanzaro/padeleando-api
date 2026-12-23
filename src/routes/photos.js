@@ -135,7 +135,7 @@ router.post('/', requireAuth, uploadTournamentPhoto, async (req, res, next) => {
     }
 
     const result = await uploadBuffer(req.file.buffer, {
-      folder: `padeliando/tournaments/${tournamentId}`,
+      folder: `padeleando/tournaments/${tournamentId}`,
     });
 
     const caption = req.body?.caption?.trim().slice(0, MAX_CAPTION_LEN) || null;

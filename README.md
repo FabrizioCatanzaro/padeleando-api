@@ -13,7 +13,7 @@
 
 ---
 
-Este es el backend. El **frontend React vive en [`padeliando`](https://github.com/FabrizioCatanzaro/padeliando)**, y ahí está la descripción completa del producto, las capturas y las decisiones de arquitectura.
+Este es el backend. El **frontend React vive en [`padeleando`](https://github.com/FabrizioCatanzaro/padeleando)**, y ahí está la descripción completa del producto, las capturas y las decisiones de arquitectura.
 
 ## Qué resuelve
 

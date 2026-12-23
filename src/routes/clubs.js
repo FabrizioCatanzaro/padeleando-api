@@ -4,7 +4,7 @@ import { MercadoPagoConfig, Preference, Payment } from 'mercadopago';
 import { getDb, withTransaction } from '../db.js';
 import { uid }    from '../uid.js';
 import { requireAuth, requireAdmin, optionalAuth } from '../middleware/auth.js';
-import { requireClubManage, requireClubBookingManage, requireClubOwner } from '../middleware/access.js';
+import { requireClubManage, requireClubBookingManage, requireClubOwner, requireClubStats } from '../middleware/access.js';
 import { uploadClubPhoto, uploadClubHeader, uploadClubClaimPhotos } from '../middleware/upload.js';
 import { uploadBuffer, deleteByPublicId } from '../lib/cloudinary.js';
 import { countBracketPlayed } from '../lib/profileStats.js';
@@ -12,11 +12,12 @@ import { arNow } from '../lib/friendlies.js';
 import { expandBookingSlots, withinHorizon, addDaysStr, hasStarted, parseBookingHorizon, DEFAULT_BOOKING_HORIZON } from '../lib/bookingSlots.js';
 import { parseClubExtras, parseCourtExtras, COURT_WALL_TYPES, clubPhotoLimit } from '../lib/clubProfile.js';
 
-const CLUB_PLANS = plansWith('club');
 import { activityFrom, buildActivity } from '../lib/clubActivity.js';
 import { championCard } from '../lib/homeChampions.js';
 import { listOpenFriendlies } from './friendlies.js';
-import { CLUB_PLAN_ENABLED, plansWith } from '../lib/planCatalog.js';
+import { CLUB_PLAN_ENABLED, clubMonthlyPrice } from '../lib/planCatalog.js';
+import { clubPlanState, parsePlanRequest } from '../lib/clubPlan.js';
+import { checkClubPlanPrice } from '../lib/clubPlanPrice.js';
 import { saveUserMp, exchangeCode, backWithResult } from '../lib/mpAccount.js';
 import { releasePendingLinks } from '../lib/registrationPayment.js';
 import { parseClubLocation, parseLocationFilter, hasLocation } from '../lib/clubLocation.js';
@@ -196,7 +197,7 @@ router.post('/requests', requireAuth, uploadClubClaimPhotos, async (req, res, ne
     const requestId = uid();
     let ownerClaim = null;
     if (owner.claim) {
-      const folder = `padeliando/club-requests/${requestId}`;
+      const folder = `padeleando/club-requests/${requestId}`;
       const [frontUp, proofUp, socialUp] = await Promise.all([
         uploadBuffer(photos.front.buffer,  { folder }),
         uploadBuffer(photos.proof.buffer,  { folder }),
@@ -544,14 +545,15 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
         CASE WHEN c.owner_visible THEN ou.username     ELSE NULL END AS owner_username,
         CASE WHEN c.owner_visible THEN ou.avatar_url    ELSE NULL END AS owner_avatar_url,
         (c.mp_access_token IS NOT NULL) AS mp_connected,
-        (c.owner_id IS NOT NULL AND (NOT ${CLUB_PLAN_ENABLED} OR EXISTS (
-          SELECT 1 FROM subscriptions s
-          WHERE s.user_id = c.owner_id AND s.plan = 'club' AND s.status = 'active'
-        ))) AS can_collect_online,
-        (${CLUB_PLAN_ENABLED}::boolean AND EXISTS (
-          SELECT 1 FROM subscriptions s
-          WHERE s.user_id = c.owner_id AND s.plan = ANY(${CLUB_PLANS}) AND s.status = 'active'
-        )) AS owner_has_club_plan
+        (c.owner_id IS NOT NULL AND (NOT ${CLUB_PLAN_ENABLED} OR club_plan_active(c.owner_id))) AS can_collect_online,
+        (${CLUB_PLAN_ENABLED}::boolean AND club_plan_active(c.owner_id)) AS owner_has_club_plan,
+        ou.club_trial_ends_at AS plan_trial_ends_at,
+        club_plan_paid(c.owner_id) AS plan_paid,
+        (SELECT row_to_json(x) FROM (
+           SELECT s.starts_at, s.ends_at, s.amount, s.billing_period FROM subscriptions s
+           WHERE s.user_id = c.owner_id AND s.plan = 'club' AND s.status = 'active'
+           ORDER BY s.created_at DESC LIMIT 1) x) AS plan_sub,
+        (SELECT r.created_at FROM club_plan_requests r WHERE r.club_id = c.id AND r.status = 'pending') AS plan_requested_at
         FROM clubs c
         LEFT JOIN users ou ON ou.id = c.owner_id
         WHERE c.id = ${req.params.id}
@@ -608,7 +610,8 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
     // Más estricto que isManager: el admin solo gestiona reservas de clubes sin dueño
     const canManageBookings = club.is_owner === true || (req.user?.role === 'admin' && !club.has_owner) || perms.includes('reservas');
 
-    const { owner_has_club_plan, ...publicClub } = club;
+    const { owner_has_club_plan, plan_trial_ends_at, plan_paid, plan_sub, plan_requested_at, ...publicClub } = club;
+    const seesPlan = isManager || canManageBookings || perms.length > 0;
     res.json({
       ...publicClub,
       photos,
@@ -620,6 +623,11 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
       can_manage: isManager,
       viewer_perms: club.is_owner ? STAFF_PERMS : perms,
       can_manage_bookings: canManageBookings,
+      club_plan: seesPlan ? clubPlanState({
+        enabled: CLUB_PLAN_ENABLED, paid: plan_paid, sub: club.is_owner || req.user?.role === 'admin' ? plan_sub : null,
+        trialEndsAt: plan_trial_ends_at, requestedAt: plan_requested_at,
+      }) : undefined,
+      plan_price: club.is_owner || req.user?.role === 'admin' ? clubMonthlyPrice(courtsList) : undefined,
       pending_bookings_count: canManageBookings ? (pendingBookings?.n ?? 0) : undefined,
       stats: {
         torneos:    agg?.torneos    ?? 0,
@@ -730,6 +738,33 @@ router.get('/:id/events', async (req, res, next) => {
 });
 
 // POST /api/clubs/:id/claim: reclamo de identidad con 3 fotos, lo resuelve un admin
+// POST /api/clubs/:id/plan-request: el dueño pide el plan Club; los admins lo ven en "Para revisar"
+router.post('/:id/plan-request', requireAuth, requireClubOwner, async (req, res, next) => {
+  try {
+    if (!req.accessCtx.is_owner) return res.status(403).json({ error: 'Solo el dueño pide el plan' });
+    const { phone, note } = parsePlanRequest(req.body);
+    const sql = getDb();
+    const [row] = await sql`
+      WITH r AS (
+        INSERT INTO club_plan_requests (id, club_id, user_id, phone, note)
+        VALUES (${uid()}, ${req.params.id}, ${req.user.id}, ${phone}, ${note})
+        ON CONFLICT (club_id) WHERE status = 'pending' DO NOTHING
+        RETURNING id, created_at
+      ),
+      n AS (
+        INSERT INTO notifications (id, user_id, type, actor_id, entity_id, body)
+        SELECT substr(md5(random()::text || u.id), 1, 7), u.id, 'club_plan_request', ${req.user.id}, ${req.params.id}, ${req.accessCtx.name}
+        FROM users u, r WHERE u.role = 'admin'
+      )
+      SELECT created_at FROM r
+      UNION ALL
+      SELECT created_at FROM club_plan_requests WHERE club_id = ${req.params.id} AND status = 'pending'
+      LIMIT 1
+    `;
+    res.status(201).json({ requested_at: row?.created_at ?? new Date().toISOString() });
+  } catch (err) { next(err); }
+});
+
 router.post('/:id/claim', requireAuth, uploadClubClaimPhotos, async (req, res, next) => {
   try {
     const sql = getDb();
@@ -757,7 +792,7 @@ router.post('/:id/claim', requireAuth, uploadClubClaimPhotos, async (req, res, n
     `;
     if (existingPending) return res.status(400).json({ error: 'Ya hay un reclamo pendiente de revisión para este club' });
 
-    const folder = `padeliando/clubs/${club.id}/claims`;
+    const folder = `padeleando/clubs/${club.id}/claims`;
     const [frontUp, proofUp, socialUp] = await Promise.all([
       uploadBuffer(front.buffer,  { folder }),
       uploadBuffer(proof.buffer,  { folder }),
@@ -1014,7 +1049,7 @@ router.post('/:id/photo', requireAuth, requireClubManage, uploadClubPhoto, async
     const [club] = await sql`SELECT id, photo_public_id FROM clubs WHERE id = ${req.params.id}`;
     if (!club) return res.status(404).json({ error: 'Club no encontrado' });
 
-    const result = await uploadBuffer(req.file.buffer, { folder: `padeliando/clubs/${club.id}` });
+    const result = await uploadBuffer(req.file.buffer, { folder: `padeleando/clubs/${club.id}` });
     if (club.photo_public_id) await deleteByPublicId(club.photo_public_id);
 
     const [updated] = await sql`
@@ -1053,7 +1088,7 @@ router.post('/:id/header', requireAuth, requireClubManage, uploadClubHeader, asy
     const [club] = await sql`SELECT id, header_public_id FROM clubs WHERE id = ${req.params.id}`;
     if (!club) return res.status(404).json({ error: 'Club no encontrado' });
 
-    const result = await uploadBuffer(req.file.buffer, { folder: `padeliando/clubs/${club.id}/header` });
+    const result = await uploadBuffer(req.file.buffer, { folder: `padeleando/clubs/${club.id}/header` });
     if (club.header_public_id) await deleteByPublicId(club.header_public_id);
 
     const [updated] = await sql`
@@ -1091,10 +1126,7 @@ router.post('/:id/photos', requireAuth, requireClubManage, uploadClubPhoto, asyn
     const sql = getDb();
     const [[club], [{ n }]] = await Promise.all([
       sql`
-        SELECT c.id, (${CLUB_PLAN_ENABLED}::boolean AND EXISTS (
-          SELECT 1 FROM subscriptions s
-          WHERE s.user_id = c.owner_id AND s.plan = ANY(${CLUB_PLANS}) AND s.status = 'active'
-        )) AS has_plan
+        SELECT c.id, (${CLUB_PLAN_ENABLED}::boolean AND club_plan_active(c.owner_id)) AS has_plan
         FROM clubs c WHERE c.id = ${req.params.id}
       `,
       sql`SELECT COUNT(*)::int AS n FROM club_photos WHERE club_id = ${req.params.id}`,
@@ -1103,7 +1135,7 @@ router.post('/:id/photos', requireAuth, requireClubManage, uploadClubPhoto, asyn
     const limit = clubPhotoLimit(club.has_plan);
     if (n >= limit) return res.status(403).json({ error: `Llegaste al límite de ${limit} fotos`, code: 'plan_limit', limit });
 
-    const result = await uploadBuffer(req.file.buffer, { folder: `padeliando/clubs/${club.id}/gallery` });
+    const result = await uploadBuffer(req.file.buffer, { folder: `padeleando/clubs/${club.id}/gallery` });
     const [photo] = await sql`
       INSERT INTO club_photos (id, club_id, url, public_id)
       VALUES (${uid()}, ${club.id}, ${result.secure_url}, ${result.public_id})
@@ -1244,6 +1276,7 @@ router.put('/:id/pricing', requireAuth, requireClubManage, async (req, res, next
     ` : null]);
     const out = { price_bands: await bandsQuery(sql, req.params.id), light_fee: club.light_fee };
     if (cp) out.court_prices = courtPrices ?? [];
+    if (cp?.prices.length) checkClubPlanPrice(sql, req.params.id).catch((e) => console.error('club plan price', e));
     res.json(out);
   } catch (err) { next(err); }
 });
@@ -1299,6 +1332,7 @@ router.post('/:id/courts', requireAuth, requireClubManage, async (req, res, next
       RETURNING id, name, floor_type, wall_type, covered, lit, external_play, price_30, price_60, floor_color, description, no_light_from, active, sort_order
     `;
     await syncLegacyCourtsCount(sql, req.params.id);
+    checkClubPlanPrice(sql, req.params.id).catch((e) => console.error('club plan price', e));
     res.status(201).json(court);
   } catch (err) { next(err); }
 });
@@ -1325,6 +1359,7 @@ router.put('/:id/courts/:courtId', requireAuth, requireClubManage, async (req, r
     `;
     if (!court) return res.status(404).json({ error: 'Cancha no encontrada' });
     await syncLegacyCourtsCount(sql, req.params.id);
+    checkClubPlanPrice(sql, req.params.id).catch((e) => console.error('club plan price', e));
     res.json(court);
   } catch (err) { next(err); }
 });
@@ -1338,6 +1373,7 @@ router.delete('/:id/courts/:courtId', requireAuth, requireClubManage, async (req
     `;
     if (!deleted) return res.status(404).json({ error: 'Cancha no encontrada' });
     await syncLegacyCourtsCount(sql, req.params.id);
+    checkClubPlanPrice(sql, req.params.id).catch((e) => console.error('club plan price', e));
     res.json({ ok: true });
   } catch (err) { next(err); }
 });
@@ -1379,10 +1415,7 @@ router.get('/:id/mercadopago/connect', requireAuth, requireClubOwner, async (req
     const sql = getDb();
     const [club] = await sql`
       SELECT c.owner_id,
-             (c.owner_id IS NOT NULL AND (NOT ${CLUB_PLAN_ENABLED} OR EXISTS (
-               SELECT 1 FROM subscriptions s
-               WHERE s.user_id = c.owner_id AND s.plan = 'club' AND s.status = 'active'
-             ))) AS can_collect_online
+             (c.owner_id IS NOT NULL AND (NOT ${CLUB_PLAN_ENABLED} OR club_plan_active(c.owner_id))) AS can_collect_online
       FROM clubs c WHERE c.id = ${req.params.id}
     `;
     if (!club) return res.status(404).json({ error: 'Club no encontrado' });
@@ -1625,7 +1658,7 @@ router.get('/:id/bookings/manage', requireAuth, requireClubBookingManage, async 
 
 // GET .../bookings/occupancy: turnos confirmados de las últimas 8 semanas por día y franja de 2 h
 const OCCUPANCY_WEEKS = 8;
-router.get('/:id/bookings/occupancy', requireAuth, requireClubBookingManage, async (req, res, next) => {
+router.get('/:id/bookings/occupancy', requireAuth, requireClubStats, async (req, res, next) => {
   try {
     const sql = getDb();
     const today = todayStr();
@@ -1762,10 +1795,7 @@ router.post('/:id/bookings', optionalAuth, async (req, res, next) => {
         SELECT c.id, c.name, c.owner_id, c.slot_minutes, c.mp_access_token, c.booking_horizon_days,
                c.booking_auto_confirm, c.booking_pay_full, c.booking_pay_deposit, c.booking_deposit_type,
                c.booking_deposit_value, c.booking_pay_club, c.booking_cancel_hours,
-               (c.owner_id IS NOT NULL AND (NOT ${CLUB_PLAN_ENABLED} OR EXISTS (
-                 SELECT 1 FROM subscriptions s
-                 WHERE s.user_id = c.owner_id AND s.plan = 'club' AND s.status = 'active'
-               ))) AS can_collect_online
+               (c.owner_id IS NOT NULL AND (NOT ${CLUB_PLAN_ENABLED} OR club_plan_active(c.owner_id))) AS can_collect_online
         FROM clubs c WHERE c.id = ${req.params.id}
       `,
       expireHolds(sql, req.params.id),

@@ -10,7 +10,9 @@ import { linkPreapprovalToUser } from './subscriptions.js';
 import { mdToHtml, personalize } from '../lib/richText.js';
 import AdminBroadcastTemplate from '../emails/AdminBroadcast.jsx';
 import { color as mailColor } from '../emails/theme.js';
-import { PLANS } from '../lib/planCatalog.js';
+import { PLANS, clubMonthlyPrice, ownerPlanPrice } from '../lib/planCatalog.js';
+import { ownerCourtsSql } from '../lib/clubPlanPrice.js';
+import { parseClubGrant } from '../lib/clubPlan.js';
 import { ANON_ID } from '../lib/deleteUser.js';
 import { normalizeLive } from '../lib/live.js';
 import { playedRowsQueries } from '../lib/profileQueries.js';
@@ -85,6 +87,8 @@ router.get('/overview', async (_req, res, next) => {
            FROM club_requests WHERE status = 'pending') AS requests,
           (SELECT json_build_object('count', COUNT(*)::int, 'oldest', MIN(k.created_at), 'club', MIN(c.name))
            FROM club_claims k JOIN clubs c ON c.id = k.club_id WHERE k.status = 'pending') AS claims,
+          (SELECT json_build_object('count', COUNT(*)::int, 'oldest', MIN(r.created_at), 'club', MIN(COALESCE(c.name, r.club_name)))
+           FROM club_plan_requests r LEFT JOIN clubs c ON c.id = r.club_id WHERE r.status = 'pending') AS plan_requests,
           (SELECT COALESCE(json_agg(x ORDER BY x.count DESC), '[]') FROM (
              SELECT t.id, t.name, t.group_id, COUNT(*)::int AS count
              FROM tournament_registrations r JOIN tournaments t ON t.id = r.tournament_id
@@ -139,7 +143,7 @@ router.get('/overview', async (_req, res, next) => {
       `,
     ]);
 
-    const pending = inbox.requests.count + inbox.claims.count + inbox.refunds_failed.length + inbox.overdue.length;
+    const pending = inbox.requests.count + inbox.claims.count + inbox.plan_requests.count + inbox.refunds_failed.length + inbox.overdue.length;
     res.json({
       totals: {
         users: totals.users, users_30d: totals.users_30d, unverified: totals.unverified,
@@ -254,7 +258,7 @@ router.get('/users/:id', async (req, res, next) => {
           u.id, u.email, u.name, u.username, u.avatar_url, u.role, u.gender, u.email_verified_at,
           u.created_at, u.last_seen_at, u.google_email, u.username_changed_at,
           (SELECT row_to_json(s) FROM (
-             SELECT plan, billing_period, status, starts_at, ends_at, mp_preapproval_id IS NOT NULL AS mercado_pago
+             SELECT plan, billing_period, status, starts_at, ends_at, amount, mp_preapproval_id IS NOT NULL AS mercado_pago
              FROM subscriptions
              WHERE user_id = u.id AND status = 'active' AND (ends_at IS NULL OR ends_at > NOW())
              ORDER BY created_at DESC LIMIT 1) s) AS subscription,
@@ -265,7 +269,10 @@ router.get('/users/:id', async (req, res, next) => {
              JOIN tournaments t ON t.id = tp.tournament_id
            WHERE p.user_id = u.id) AS playing_groups,
           (SELECT COALESCE(json_agg(json_build_object('id', c.id, 'name', c.name) ORDER BY c.name), '[]')
-           FROM clubs c WHERE c.owner_id = u.id) AS clubs
+           FROM clubs c WHERE c.owner_id = u.id) AS clubs,
+          u.club_trial_ends_at,
+          (SELECT COALESCE(json_agg(json_build_object('club_id', cc.club_id, 'active', cc.active, 'price_60', cc.price_60)), '[]')
+           FROM club_courts cc JOIN clubs c ON c.id = cc.club_id WHERE c.owner_id = u.id) AS club_courts
         FROM users u WHERE u.id = ${id}
       `,
       ...playedRowsQueries(sql, id),
@@ -279,8 +286,10 @@ router.get('/users/:id', async (req, res, next) => {
     if (!user) return res.status(404).json({ error: 'Usuario no encontrado' });
     const changedAt = user.username_changed_at ? new Date(user.username_changed_at) : null;
     const nextChange = changedAt ? new Date(changedAt.getTime() + USERNAME_WAIT_DAYS * 86400000) : null;
+    const { club_courts: clubCourts, ...rest } = user;
     res.json({
-      ...user,
+      ...rest,
+      club_plan_price: rest.clubs.length ? ownerPlanPrice(clubCourts) : null,
       username_change_at: nextChange && nextChange > new Date() ? nextChange : null,
       matches: sumPlayed(id, base, bracketRows, friendly).partidos,
       actions,
@@ -512,6 +521,111 @@ router.post('/users/:id/grant-premium', async (req, res, next) => {
   } catch (err) { next(err); }
 });
 
+// ── POST /api/admin/users/:id/grant-club-plan ─────────────────────────────────
+// Abono del plan Club cargado a mano: mensual o anual, desde una fecha, con su monto.
+router.post('/users/:id/grant-club-plan', async (req, res, next) => {
+  try {
+    const sql = getDb();
+    const { id } = req.params;
+    const { grant, error } = parseClubGrant(req.body);
+    if (error) return res.status(400).json({ error });
+    const [user] = await sql`SELECT id, (SELECT c.id FROM clubs c WHERE c.owner_id = users.id ORDER BY c.created_at LIMIT 1) AS club_id FROM users WHERE id = ${id} AND id <> ${ANON_ID}`;
+    if (!user) return res.status(404).json({ error: 'Usuario no encontrado' });
+    if (!user.club_id) return res.status(409).json({ error: 'Esta cuenta no es dueña de ningún club' });
+    const [created] = await sql`
+      WITH old AS (
+        UPDATE subscriptions SET status = 'expired' WHERE user_id = ${id} AND status = 'active' RETURNING id
+      ),
+      s AS (
+        INSERT INTO subscriptions (id, user_id, plan, billing_period, status, starts_at, ends_at, amount)
+        SELECT ${uid()}, ${id}, 'club', ${grant.billing_period}, 'active', ${grant.starts_at}, ${grant.ends_at}, ${grant.amount}
+        FROM (SELECT COUNT(*) FROM old) x
+        RETURNING id, plan, billing_period, status, starts_at, ends_at, amount
+      ),
+      done AS (
+        UPDATE club_plan_requests r SET status = 'done', handled_by = ${req.user.id}, handled_at = NOW()
+        FROM clubs c WHERE c.id = r.club_id AND c.owner_id = ${id} AND r.status = 'pending'
+        RETURNING r.id
+      ),
+      n AS (
+        INSERT INTO notifications (id, user_id, type, actor_id, entity_id, body)
+        SELECT substr(md5(random()::text || s.id), 1, 7), ${id}, 'club_plan_granted', ${req.user.id}, ${user.club_id}, ${grant.billing_period}
+        FROM s
+      ),
+      seen AS (DELETE FROM notifications WHERE type = 'club_plan_price' AND entity_id = ${id})
+      SELECT * FROM s
+    `;
+    await logAction(sql, req.user.id, id, 'grant_plan', { plan: 'club', billing: grant.billing_period, starts_at: grant.starts_at, amount: grant.amount });
+    res.status(201).json(created);
+  } catch (err) { next(err); }
+});
+
+// ── GET /api/admin/club-plan-requests ─────────────────────────────────────────
+router.get('/club-plan-requests', async (req, res, next) => {
+  try {
+    const sql = getDb();
+    const all = req.query.status === 'todas';
+    const rows = await sql`
+      SELECT r.id, r.status, r.phone, r.note, r.created_at, r.handled_at,
+             c.id AS club_id, COALESCE(c.name, r.club_name) AS club_name, COALESCE(c.locality, r.locality) AS locality, c.province,
+             u.id AS user_id, u.name AS user_name, u.username, u.email, u.whatsapp, u.club_trial_ends_at,
+             (SELECT COALESCE(json_agg(json_build_object('active', cc.active, 'price_60', cc.price_60)), '[]')
+              FROM club_courts cc WHERE cc.club_id = c.id) AS courts,
+             (SELECT row_to_json(x) FROM (
+                SELECT s.plan, s.billing_period, s.starts_at, s.ends_at, s.amount FROM subscriptions s
+                WHERE s.user_id = u.id AND s.status = 'active' ORDER BY s.created_at DESC LIMIT 1) x) AS subscription
+      FROM club_plan_requests r
+      LEFT JOIN clubs c ON c.id = r.club_id
+      JOIN users u ON u.id = r.user_id
+      WHERE ${all}::boolean OR r.status = 'pending'
+      ORDER BY (r.status = 'pending') DESC, r.created_at DESC
+      LIMIT 100
+    `;
+    res.json(rows.map(({ courts, ...r }) => ({
+      ...r,
+      courts_active: courts.filter((c) => c.active !== false).length,
+      suggested_amount: clubMonthlyPrice(courts),
+    })));
+  } catch (err) { next(err); }
+});
+
+// ── PATCH /api/admin/club-plan-requests/:id/club ──────────────────────────────
+// Asigna un club sin dueño a quien pidió el plan; el trigger le da la prueba si es su primer club.
+router.patch('/club-plan-requests/:id/club', async (req, res, next) => {
+  try {
+    const sql = getDb();
+    const clubId = typeof req.body?.club_id === 'string' ? req.body.club_id : null;
+    const [row] = await sql`
+      WITH r AS (SELECT id, user_id FROM club_plan_requests WHERE id = ${req.params.id} AND status = 'pending' AND club_id IS NULL),
+      c AS (
+        UPDATE clubs SET owner_id = r.user_id FROM r
+        WHERE clubs.id = ${clubId} AND clubs.owner_id IS NULL
+        RETURNING clubs.id, clubs.name
+      ),
+      u AS (UPDATE club_plan_requests SET club_id = c.id FROM c WHERE club_plan_requests.id = ${req.params.id} RETURNING club_plan_requests.id)
+      SELECT c.id, c.name, (SELECT COUNT(*) FROM u)::int AS updated FROM c
+    `;
+    if (!row) return res.status(409).json({ error: 'El pedido ya tiene club o ese club ya tiene dueño' });
+    res.json({ club_id: row.id, club_name: row.name });
+  } catch (err) { next(err); }
+});
+
+// ── PATCH /api/admin/club-plan-requests/:id ───────────────────────────────────
+router.patch('/club-plan-requests/:id', async (req, res, next) => {
+  try {
+    const status = req.body?.status;
+    if (status !== 'dismissed' && status !== 'done') return res.status(400).json({ error: 'Estado inválido' });
+    const sql = getDb();
+    const [row] = await sql`
+      UPDATE club_plan_requests SET status = ${status}, handled_by = ${req.user.id}, handled_at = NOW()
+      WHERE id = ${req.params.id} AND status = 'pending'
+      RETURNING id, status
+    `;
+    if (!row) return res.status(409).json({ error: 'La solicitud ya no está pendiente' });
+    res.json(row);
+  } catch (err) { next(err); }
+});
+
 // ── POST /api/admin/users/:id/revoke-premium ─────────────────────────────────
 // Cancela cualquier suscripción premium activa del usuario.
 router.post('/users/:id/revoke-premium', async (req, res, next) => {
@@ -583,12 +697,21 @@ router.post('/users/:id/extend-plan', async (req, res, next) => {
   try {
     const sql = getDb();
     const days = Math.max(1, Math.min(365, parseInt(req.body?.days ?? '30', 10) || 30));
+    const renew = req.body?.renew === true;
+    const courts = renew ? await ownerCourtsSql(sql, req.params.id) : [];
+    const newAmount = renew && courts.length ? ownerPlanPrice(courts) : null;
     const [sub] = await sql`
-      UPDATE subscriptions SET ends_at = GREATEST(ends_at, NOW()) + ${days} * INTERVAL '1 day'
-      WHERE user_id = ${req.params.id} AND status = 'active' AND plan <> 'free' AND billing_period = 'trial'
-      RETURNING id, plan, billing_period, status, starts_at, ends_at
+      UPDATE subscriptions SET amount = CASE WHEN plan = 'club' AND ${newAmount}::numeric IS NOT NULL THEN ${newAmount}::numeric ELSE amount END,
+        ends_at = CASE
+          WHEN ${renew}::boolean AND billing_period = 'annual'  THEN ends_at + INTERVAL '1 year'
+          WHEN ${renew}::boolean AND billing_period = 'monthly' THEN ends_at + INTERVAL '1 month'
+          ELSE GREATEST(ends_at, NOW()) + ${days} * INTERVAL '1 day' END
+      WHERE user_id = ${req.params.id} AND status = 'active' AND plan <> 'free'
+        AND (billing_period = 'trial' OR mp_preapproval_id IS NULL)
+      RETURNING id, plan, billing_period, status, starts_at, ends_at, amount
     `;
-    if (!sub) return res.status(409).json({ error: 'No tiene una cortesía activa para extender' });
+    if (!sub) return res.status(409).json({ error: 'No tiene un plan dado a mano para extender' });
+    if (renew) await sql`DELETE FROM notifications WHERE type = 'club_plan_price' AND entity_id = ${req.params.id}`;
     await logAction(sql, req.user.id, req.params.id, 'extend_plan', { plan: sub.plan, days, ends_at: sub.ends_at });
     res.json(sub);
   } catch (err) { next(err); }
