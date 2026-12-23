@@ -183,7 +183,7 @@ router.post('/clubs/:id/products/:productId/photo', requireAuth, requireClubCata
     const sql = getDb();
     const [prev] = await sql`SELECT photo_public_id FROM club_products WHERE id = ${req.params.productId} AND club_id = ${req.params.id}`;
     if (!prev) return res.status(404).json({ error: 'Producto no encontrado' });
-    const up = await uploadBuffer(req.file.buffer, { folder: `padeliando/clubs/${req.params.id}/products` });
+    const up = await uploadBuffer(req.file.buffer, { folder: `padeleando/clubs/${req.params.id}/products` });
     const [row] = await sql.query(
       `UPDATE club_products AS p SET photo_url = $3, photo_public_id = $4, updated_at = NOW()
        WHERE p.id = $2 AND p.club_id = $1 RETURNING ${PRODUCT_COLS}`,

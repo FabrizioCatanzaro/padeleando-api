@@ -197,7 +197,7 @@ router.post('/requests', requireAuth, uploadClubClaimPhotos, async (req, res, ne
     const requestId = uid();
     let ownerClaim = null;
     if (owner.claim) {
-      const folder = `padeliando/club-requests/${requestId}`;
+      const folder = `padeleando/club-requests/${requestId}`;
       const [frontUp, proofUp, socialUp] = await Promise.all([
         uploadBuffer(photos.front.buffer,  { folder }),
         uploadBuffer(photos.proof.buffer,  { folder }),
@@ -792,7 +792,7 @@ router.post('/:id/claim', requireAuth, uploadClubClaimPhotos, async (req, res, n
     `;
     if (existingPending) return res.status(400).json({ error: 'Ya hay un reclamo pendiente de revisión para este club' });
 
-    const folder = `padeliando/clubs/${club.id}/claims`;
+    const folder = `padeleando/clubs/${club.id}/claims`;
     const [frontUp, proofUp, socialUp] = await Promise.all([
       uploadBuffer(front.buffer,  { folder }),
       uploadBuffer(proof.buffer,  { folder }),
@@ -1049,7 +1049,7 @@ router.post('/:id/photo', requireAuth, requireClubManage, uploadClubPhoto, async
     const [club] = await sql`SELECT id, photo_public_id FROM clubs WHERE id = ${req.params.id}`;
     if (!club) return res.status(404).json({ error: 'Club no encontrado' });
 
-    const result = await uploadBuffer(req.file.buffer, { folder: `padeliando/clubs/${club.id}` });
+    const result = await uploadBuffer(req.file.buffer, { folder: `padeleando/clubs/${club.id}` });
     if (club.photo_public_id) await deleteByPublicId(club.photo_public_id);
 
     const [updated] = await sql`
@@ -1088,7 +1088,7 @@ router.post('/:id/header', requireAuth, requireClubManage, uploadClubHeader, asy
     const [club] = await sql`SELECT id, header_public_id FROM clubs WHERE id = ${req.params.id}`;
     if (!club) return res.status(404).json({ error: 'Club no encontrado' });
 
-    const result = await uploadBuffer(req.file.buffer, { folder: `padeliando/clubs/${club.id}/header` });
+    const result = await uploadBuffer(req.file.buffer, { folder: `padeleando/clubs/${club.id}/header` });
     if (club.header_public_id) await deleteByPublicId(club.header_public_id);
 
     const [updated] = await sql`
@@ -1135,7 +1135,7 @@ router.post('/:id/photos', requireAuth, requireClubManage, uploadClubPhoto, asyn
     const limit = clubPhotoLimit(club.has_plan);
     if (n >= limit) return res.status(403).json({ error: `Llegaste al límite de ${limit} fotos`, code: 'plan_limit', limit });
 
-    const result = await uploadBuffer(req.file.buffer, { folder: `padeliando/clubs/${club.id}/gallery` });
+    const result = await uploadBuffer(req.file.buffer, { folder: `padeleando/clubs/${club.id}/gallery` });
     const [photo] = await sql`
       INSERT INTO club_photos (id, club_id, url, public_id)
       VALUES (${uid()}, ${club.id}, ${result.secure_url}, ${result.public_id})
