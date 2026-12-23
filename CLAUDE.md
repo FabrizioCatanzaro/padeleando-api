@@ -389,6 +389,13 @@ Route sizes are uneven on purpose: `groups.js` (~1.2k lines) and `tournaments.js
 - **Bar**: see [Bar del club](#bar-del-club).
 - **Offline queue**: sales and manual movements take `client_id` (`parseClientId`) and `queued_at` (`parseQueuedAt`: not in the future, at most 24 h old). `client_id` is unique per club (`uq_club_sales_client`, `uq_cash_movements_client`): a retry of something already saved answers 200 with `duplicate: true` and the current cash state, never a second charge. `queued_at` becomes `created_at`, never before the session opened. A queued sale whose prices changed still gets 409 `price_changed`.
 
+### Reportes
+
+- `GET /clubs/:id/reports?from&to[&detail=1]` (`routes/clubReports.js`, `requireClubReports`: owner, admin or staff with `reportes`, Club plan). `parseReportRange`: the current month by default, never past today, 93 days at most. `previousRange`: the previous month up to the same day when the range starts on the 1st, otherwise the same number of days just before. One `Promise.all` of 12 queries; `lib/clubReports.js#buildReport` (pure, tested) does the rest.
+- **What counts and when**: a counter sale when it's made, a tab when it closes (its court amount and the "Luz" item go to Canchas, the rest to Bar y tienda), a booking on its date (what was paid through the app minus refunds, and a balance marked as paid outside a closed court tab). Payment methods come from the payments of those same sales and tabs, plus "Cuenta corriente", "Online por la app" and "Saldo cobrado sin caja", so they add up to the total.
+- Profit: `club_sale_items.unit_cost` and `club_tab_items.unit_cost` keep the product cost at the moment of the sale (`parseItems`); older rows fall back to the current cost. Items without a cost are counted in `no_cost_qty`.
+- Occupancy: confirmed bookings plus fixed-turn dates that block (`fixedRows`), as minutes per hour and per court. The % is computed in the frontend, which has the schedule parser.
+
 ### Cuenta corriente
 
 - `routes/clubCustomers.js` (mounted at `/api`, `requireClubCash` to read, `requireClubCashWrite` to write), rules in `lib/clubCustomers.js` (tested). Tables `club_customers` (one active name per club, optional `credit_limit`) and `club_customer_moves` (`charge` or `payment`, the session, the cash movement of a payment, `ref_type`/`ref_id` of the sale or tab, the part's `label` and `client_id`).

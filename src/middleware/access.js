@@ -166,3 +166,6 @@ export const requireClubCashWrite = clubGuard('caja', false, { needsPlan: true }
 
 // Estadísticas de ocupación: plan Club
 export const requireClubStats = clubGuard('reservas', true, { needsPlan: true });
+
+// Reportes de ventas, ocupación y caja: plan Club
+export const requireClubReports = clubGuard('reportes', false, { needsPlan: true });

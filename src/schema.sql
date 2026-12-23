@@ -1554,3 +1554,7 @@ CREATE INDEX IF NOT EXISTS idx_club_customer_moves_customer ON club_customer_mov
 CREATE INDEX IF NOT EXISTS idx_club_customer_moves_ref ON club_customer_moves(ref_type, ref_id) WHERE ref_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_club_customer_moves_session ON club_customer_moves(session_id) WHERE session_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_club_customer_moves_client ON club_customer_moves(club_id, client_id) WHERE client_id IS NOT NULL;
+
+-- Reportes · costo de cada producto al venderlo, para la ganancia
+ALTER TABLE club_sale_items ADD COLUMN IF NOT EXISTS unit_cost NUMERIC(12,2);
+ALTER TABLE club_tab_items ADD COLUMN IF NOT EXISTS unit_cost NUMERIC(12,2);

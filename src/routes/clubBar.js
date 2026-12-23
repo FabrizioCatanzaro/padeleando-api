@@ -291,7 +291,7 @@ router.post('/clubs/:id/bar/tabs/:tabId/items', requireAuth, requireClubCashWrit
     const sql = getDb();
     const clubId = req.params.id;
     const [products, extras, cats, [club]] = await Promise.all([
-      sql`SELECT id, name, price, track_stock, register_ids, active, category_id FROM club_products WHERE club_id = ${clubId}`,
+      sql`SELECT id, name, price, cost, track_stock, register_ids, active, category_id FROM club_products WHERE club_id = ${clubId}`,
       sql`SELECT id, name, price FROM club_extras WHERE club_id = ${clubId} AND active`,
       sql`SELECT id FROM club_product_categories WHERE club_id = ${clubId} AND kitchen`,
       sql`SELECT kitchen_orders FROM clubs WHERE id = ${clubId}`,
@@ -305,9 +305,9 @@ router.post('/clubs/:id/bar/tabs/:tabId/items', requireAuth, requireClubCashWrit
       const open = await client.query("SELECT 1 FROM club_tabs WHERE id = $1 AND club_id = $2 AND status = 'open' FOR UPDATE", [req.params.tabId, clubId]);
       if (!open.rowCount) return false;
       await client.query(
-        `INSERT INTO club_tab_items (id, tab_id, club_id, product_id, name, unit_price, qty, extras, removals, note, line_total, unlisted, kitchen, part, added_by)
-         SELECT x.id, $1, $2, x.product_id, x.name, x.unit_price, x.qty, x.extras, x.removals, x.note, x.line_total, x.unlisted, x.kitchen, x.part, $4
-         FROM jsonb_to_recordset($3::jsonb) AS x(id text, product_id text, name text, unit_price numeric, qty int, extras jsonb, removals jsonb, note text, line_total numeric, unlisted boolean, kitchen text, part text)`,
+        `INSERT INTO club_tab_items (id, tab_id, club_id, product_id, name, unit_price, unit_cost, qty, extras, removals, note, line_total, unlisted, kitchen, part, added_by)
+         SELECT x.id, $1, $2, x.product_id, x.name, x.unit_price, x.unit_cost, x.qty, x.extras, x.removals, x.note, x.line_total, x.unlisted, x.kitchen, x.part, $4
+         FROM jsonb_to_recordset($3::jsonb) AS x(id text, product_id text, name text, unit_price numeric, unit_cost numeric, qty int, extras jsonb, removals jsonb, note text, line_total numeric, unlisted boolean, kitchen text, part text)`,
         [req.params.tabId, clubId, JSON.stringify(rows), req.user.id],
       );
       if (parsed.stock.length) {

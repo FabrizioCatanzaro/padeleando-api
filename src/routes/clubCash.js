@@ -189,7 +189,7 @@ router.post('/clubs/:id/cash/sales', requireAuth, requireClubCashWrite, async (r
     const queuedAt = parseQueuedAt(req.body?.queued_at);
     const [[session], products, extras, methods, [dup], kitchenCats, [club]] = await Promise.all([
       sql`SELECT id, register_id FROM club_cash_sessions WHERE id = ${sessionId} AND club_id = ${clubId} AND closed_at IS NULL`,
-      sql`SELECT id, name, price, track_stock, register_ids, active, category_id FROM club_products WHERE club_id = ${clubId}`,
+      sql`SELECT id, name, price, cost, track_stock, register_ids, active, category_id FROM club_products WHERE club_id = ${clubId}`,
       sql`SELECT id, name, price FROM club_extras WHERE club_id = ${clubId} AND active`,
       sql`SELECT id, kind FROM club_payment_methods WHERE club_id = ${clubId} AND active`,
       clientId ? sql`SELECT id, total FROM club_sales WHERE club_id = ${clubId} AND client_id = ${clientId}` : [],
@@ -228,9 +228,9 @@ router.post('/clubs/:id/cash/sales', requireAuth, requireClubCashWrite, async (r
         [saleId, clubId, session.id, session.register_id, sale.total, sale.summary, req.user.id, clientId, open.rows[0].opened_at, queuedAt],
       );
       await client.query(
-        `INSERT INTO club_sale_items (id, sale_id, club_id, product_id, name, unit_price, qty, extras, removals, note, line_total, unlisted, sort_order, kitchen)
-         SELECT x.id, $1, $2, x.product_id, x.name, x.unit_price, x.qty, x.extras, x.removals, x.note, x.line_total, x.unlisted, x.sort_order, x.kitchen
-         FROM jsonb_to_recordset($3::jsonb) AS x(id text, product_id text, name text, unit_price numeric, qty int, extras jsonb, removals jsonb, note text, line_total numeric, unlisted boolean, sort_order int, kitchen text)`,
+        `INSERT INTO club_sale_items (id, sale_id, club_id, product_id, name, unit_price, unit_cost, qty, extras, removals, note, line_total, unlisted, sort_order, kitchen)
+         SELECT x.id, $1, $2, x.product_id, x.name, x.unit_price, x.unit_cost, x.qty, x.extras, x.removals, x.note, x.line_total, x.unlisted, x.sort_order, x.kitchen
+         FROM jsonb_to_recordset($3::jsonb) AS x(id text, product_id text, name text, unit_price numeric, unit_cost numeric, qty int, extras jsonb, removals jsonb, note text, line_total numeric, unlisted boolean, sort_order int, kitchen text)`,
         [saleId, clubId, JSON.stringify(sale.items.map((i, n) => ({ ...i, id: uid(), sort_order: n, kitchen: kitchen[n] })))],
       );
       await client.query(

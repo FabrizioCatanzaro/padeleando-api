@@ -57,14 +57,14 @@ export function parseItems(list, { products = new Map(), extras = new Map(), reg
       const p = products.get(raw.product_id);
       if (!p || !p.active) return { error: 'Un producto ya no está a la venta' };
       if (!sellsIn(p, registerId)) return { error: `${p.name} no se vende en esta caja` };
-      base = { product_id: p.id, name: p.name, unit_price: Number(p.price), unlisted: raw.unlisted === true };
+      base = { product_id: p.id, name: p.name, unit_price: Number(p.price), unit_cost: p.cost == null ? null : Number(p.cost), unlisted: raw.unlisted === true };
       if (p.track_stock) stock.set(p.id, (stock.get(p.id) ?? 0) + qty);
     } else {
       const name = text(raw.name, 60);
       const price = parseMoney(raw.price);
       if (!name) return { error: 'El producto sin cargar necesita un nombre' };
       if (!price || Number.isNaN(price)) return { error: `Revisá el precio de ${name}` };
-      base = { product_id: null, name, unit_price: price, unlisted: true };
+      base = { product_id: null, name, unit_price: price, unit_cost: null, unlisted: true };
     }
     const unit = base.unit_price + ex.extras.reduce((a, e) => a + e.price, 0);
     items.push({ ...base, qty, extras: ex.extras, removals, note, line_total: unit * qty });

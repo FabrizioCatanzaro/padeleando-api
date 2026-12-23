@@ -1,7 +1,7 @@
 import { CLUB_PLAN_ENABLED } from './planCatalog.js';
 
-export const STAFF_PERMS = ['reservas', 'caja', 'stock', 'config'];
-export const STAFF_PERM_LABEL = { reservas: 'Reservas', caja: 'Caja y bar', stock: 'Stock y compras', config: 'Configuración' };
+export const STAFF_PERMS = ['reservas', 'caja', 'stock', 'reportes', 'config'];
+export const STAFF_PERM_LABEL = { reservas: 'Reservas', caja: 'Caja y bar', stock: 'Stock y compras', reportes: 'Reportes', config: 'Configuración' };
 
 /** Permisos válidos, sin repetir y en el orden del catálogo; al menos uno. */
 export function parsePerms(list) {
