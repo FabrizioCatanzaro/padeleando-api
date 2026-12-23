@@ -269,6 +269,70 @@ router.delete('/clubs/:id/fixed-turns/:turnId', requireAuth, requireClubBookingM
 });
 
 // GET /api/clubs/:id/agenda?date=: el día del club para el panel, con nombres, pagos, turnos fijos y pendientes
+const CAL_DATE = /^\d{4}-\d{2}-\d{2}$/;
+const CAL_MAX_DAYS = 62;
+
+// GET /api/clubs/:id/bookings/calendar?from&to: reservas y fechas de turnos fijos del rango, para la solapa Reservas
+router.get('/clubs/:id/bookings/calendar', requireAuth, requireClubBookingManage, async (req, res, next) => {
+  try {
+    const { from, to } = req.query;
+    if (!CAL_DATE.test(from ?? '') || !CAL_DATE.test(to ?? '') || from > to) return res.status(400).json({ error: 'Fechas inválidas' });
+    if (Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86400000) + 1 > CAL_MAX_DAYS) return res.status(400).json({ error: `Hasta ${CAL_MAX_DAYS} días` });
+    const sql = getDb();
+    const clubId = req.params.id;
+    const [bookings, turns, tabs] = await Promise.all([
+      sql`
+        SELECT b.id, b.group_id, b.court_id, c.name AS court_name, b.date::text AS date, b.start_time::text AS start_time,
+               b.duration_minutes, b.price, b.status, b.guest_name, b.guest_contact, b.user_id,
+               u.username AS user_username, u.avatar_url AS user_avatar_url,
+               b.decision_reason, b.decided_at, b.created_at, b.payment_status, b.pay_mode, b.online_amount, b.deposit_amount,
+               b.balance_amount, b.amount_paid, b.hold_until, b.cancel_until, b.refund_amount, b.refund_status,
+               b.balance_paid_at, bu.name AS balance_paid_by_name, cu.name AS created_by_name, du.name AS decided_by_name
+        FROM bookings b
+        LEFT JOIN club_courts c ON c.id = b.court_id
+        LEFT JOIN users u ON u.id = b.user_id
+        LEFT JOIN users cu ON cu.id = b.created_by
+        LEFT JOIN users du ON du.id = b.decided_by
+        LEFT JOIN users bu ON bu.id = b.balance_paid_by
+        WHERE b.club_id = ${clubId} AND b.date >= ${from}::date AND b.date <= ${to}::date
+          AND (b.status IN ('pending', 'confirmed', 'rejected') OR (b.status = 'awaiting_payment' AND b.hold_until > NOW()))
+        ORDER BY b.date, b.start_time
+      `,
+      sql`
+        SELECT t.id, t.court_id, cc.name AS court_name, t.weekday, t.start_time::text AS start_time, t.slots,
+               t.starts_on::text AS starts_on, t.ends_on::text AS ends_on, t.guest_name, t.guest_contact,
+               u.name AS user_name, u.username AS user_username,
+               COALESCE((SELECT json_agg(json_build_object('date', s.date::text, 'kind', s.kind)) FROM club_fixed_turn_skips s
+                         WHERE s.turn_id = t.id AND s.date BETWEEN ${from}::date AND ${to}::date), '[]') AS skips
+        FROM club_fixed_turns t JOIN club_courts cc ON cc.id = t.court_id LEFT JOIN users u ON u.id = t.user_id
+        WHERE t.club_id = ${clubId} AND t.starts_on <= ${to}::date AND (t.ends_on IS NULL OR t.ends_on >= ${from}::date)
+      `,
+      sql`
+        SELECT x.id, x.status, x.booking_group_id, x.fixed_turn_id, to_char(x.turn_date, 'YYYY-MM-DD') AS turn_date FROM club_tabs x
+        WHERE x.club_id = ${clubId} AND x.kind = 'court' AND x.status <> 'cancelled'
+          AND (x.turn_date BETWEEN ${from}::date AND ${to}::date
+            OR x.booking_group_id IN (SELECT b.group_id FROM bookings b WHERE b.club_id = ${clubId} AND b.date BETWEEN ${from}::date AND ${to}::date))
+      `,
+    ]);
+    const tabOf = (t) => (t ? { id: t.id, status: t.status } : null);
+    const byGroup = new Map(tabs.filter((t) => t.booking_group_id).map((t) => [t.booking_group_id, t]));
+    const byTurn = new Map(tabs.filter((t) => t.fixed_turn_id).map((t) => [`${t.fixed_turn_id}|${t.turn_date}`, t]));
+    const fixed = [];
+    for (const t of turns) {
+      for (const d of turnDates(t, from, to, t.skips)) {
+        if (!blocksDate(d.state)) continue;
+        fixed.push({
+          turn_id: t.id, date: d.date, state: d.state, court_id: t.court_id, court_name: t.court_name,
+          start: String(t.start_time).slice(0, 5), end: endTime(t), slots: t.slots,
+          who: t.guest_name ?? t.user_name ?? 'Turno fijo', user_username: t.user_username, guest_contact: t.guest_contact,
+          tab: tabOf(byTurn.get(`${t.id}|${d.date}`)),
+        });
+      }
+    }
+    res.json({ bookings: bookings.map((b) => ({ ...b, tab: tabOf(byGroup.get(b.group_id)) })), fixed });
+  } catch (err) { next(err); }
+});
+
 router.get('/clubs/:id/agenda', requireAuth, requireClubBookingManage, async (req, res, next) => {
   try {
     const sql = getDb();

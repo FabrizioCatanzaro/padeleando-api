@@ -129,7 +129,7 @@ const NEVER_STORE = [
 // Gestión de reservas del dueño y Mercado Pago Connect: nunca en caché
 // compartida -- son GET pero devuelven datos por-usuario (o hacen un redirect
 // con efectos), y sin esto el prefijo público de /api/clubs los agarraría.
-const NEVER_STORE_PATTERNS = [/^\/api\/clubs\/[^/]+\/staff/, /^\/api\/clubs\/[^/]+\/(fixed-turns|agenda|shop|products|cash|bar|stock|suppliers|purchases|customers|reports)/, /^\/api\/bookings\/fixed/, /\/bookings\/manage$/, /\/bookings\/occupancy$/, /\/mercadopago\/(connect|callback)$/, /\/players\/[^/]+\/ficha$/];
+const NEVER_STORE_PATTERNS = [/^\/api\/clubs\/[^/]+\/staff/, /^\/api\/clubs\/[^/]+\/(fixed-turns|agenda|shop|products|cash|bar|stock|suppliers|purchases|customers|reports)/, /^\/api\/bookings\/fixed/, /\/bookings\/(manage|calendar)$/, /\/bookings\/occupancy$/, /\/mercadopago\/(connect|callback)$/, /\/players\/[^/]+\/ficha$/];
 
 // Respuestas que dependen de quién mira: private, no-cache (nearby queda público)
 const VIEWER_DEPENDENT_PATTERNS = [

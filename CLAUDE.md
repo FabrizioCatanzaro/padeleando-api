@@ -389,6 +389,10 @@ Route sizes are uneven on purpose: `groups.js` (~1.2k lines) and `tournaments.js
 - **Bar**: see [Bar del club](#bar-del-club).
 - **Offline queue**: sales and manual movements take `client_id` (`parseClientId`) and `queued_at` (`parseQueuedAt`: not in the future, at most 24 h old). `client_id` is unique per club (`uq_club_sales_client`, `uq_cash_movements_client`): a retry of something already saved answers 200 with `duplicate: true` and the current cash state, never a second charge. `queued_at` becomes `created_at`, never before the session opened. A queued sale whose prices changed still gets 409 `price_changed`.
 
+### Calendario de reservas
+
+- `GET /clubs/:id/bookings/calendar?from&to` (`routes/fixedTurns.js`, booking managers, 62 days at most, `no-store`): the booking rows of the range with everything the detail needs (who created and decided, payment, deposit, balance, refunds, the court tab) and the fixed-turn dates that block (`blocksDate`), in one round of three queries.
+
 ### Días especiales del club
 
 - `club_closures` (`starts_on`, `ends_on`, `kind` `closed`|`hours`, `open_time`, `close_time`, `reason`). Rules in `lib/clubClosures.js` (tested): `parseClosure`, `closureOn` (the last one loaded wins), `slotAllowed`, `bookingClosureError`, `closureTurnSkips`, `closureConflicts`. Routes in `routes/clubClosures.js`: `GET /clubs/:id/closures`, `POST` and `DELETE` (`requireClubClosures`: reservas or config). `GET /clubs/:id` adds `closures`.
