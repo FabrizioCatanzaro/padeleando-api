@@ -1,3 +1,4 @@
+import { applyClosureSkips } from './clubClosures.js';
 import { Router } from 'express';
 import { getDb } from '../db.js';
 import { uid } from '../uid.js';
@@ -128,6 +129,7 @@ router.post('/clubs/:id/fixed-turns', requireAuth, requireClubBookingManage, asy
       INSERT INTO club_fixed_turn_skips (turn_id, date, kind, created_by)
       SELECT t.id, d::date, 'salteada', ${req.user.id} FROM t, unnest(${[...skip]}::text[]) AS d
     `;
+    await applyClosureSkips(sql, req.params.id, id, req.user.id);
     if (f.user_id && f.user_id !== req.user.id) {
       await sql`
         INSERT INTO notifications (id, user_id, type, actor_id, entity_id, body)
@@ -189,6 +191,7 @@ router.patch('/clubs/:id/fixed-turns/:turnId', requireAuth, requireClubBookingMa
       SELECT ${turn.id}, d::date, 'salteada', ${req.user.id} FROM unnest(${[...skip]}::text[]) AS d
       ON CONFLICT (turn_id, date) DO UPDATE SET kind = 'salteada'
     `;
+    await applyClosureSkips(sql, req.params.id, turn.id, req.user.id);
     if (f.user_id && f.user_id !== turn.user_id && f.user_id !== req.user.id) {
       await sql`
         INSERT INTO notifications (id, user_id, type, actor_id, entity_id, body)
@@ -326,7 +329,7 @@ router.get('/clubs/:id/agenda', requireAuth, requireClubBookingManage, async (re
     const fixed = [];
     for (const t of turns) {
       for (const d of turnDates(t, date, next, t.skips)) {
-        if (d.state === 'salteada' || d.state === 'liberada') continue;
+        if (!blocksDate(d.state)) continue;
         fixed.push({
           turn_id: t.id, date: d.date, state: d.state, court_id: t.court_id, court_name: t.court_name,
           start: String(t.start_time).slice(0, 5), end: endTime(t), slots: t.slots,

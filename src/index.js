@@ -28,6 +28,7 @@ import clubBarRouter from './routes/clubBar.js';
 import clubStockRouter from './routes/clubStock.js';
 import clubCustomersRouter from './routes/clubCustomers.js';
 import clubReportsRouter from './routes/clubReports.js';
+import clubClosuresRouter from './routes/clubClosures.js';
 import cronRouter from './routes/cron.js';
 import mailRouter from './routes/mail.js';
 import subscriptionsRouter  from './routes/subscriptions.js';
@@ -186,6 +187,7 @@ app.use('/api',               clubBarRouter);
 app.use('/api',               clubStockRouter);
 app.use('/api',               clubCustomersRouter);
 app.use('/api',               clubReportsRouter);
+app.use('/api',               clubClosuresRouter);
 app.use('/api',               collaboratorsRouter);
 
 app.get('/health', (_req, res) => res.json({ ok: true }));

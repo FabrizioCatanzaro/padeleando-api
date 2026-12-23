@@ -1558,3 +1558,23 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_club_customer_moves_client ON club_customer
 -- Reportes · costo de cada producto al venderlo, para la ganancia
 ALTER TABLE club_sale_items ADD COLUMN IF NOT EXISTS unit_cost NUMERIC(12,2);
 ALTER TABLE club_tab_items ADD COLUMN IF NOT EXISTS unit_cost NUMERIC(12,2);
+
+-- Cierres y horarios especiales del club (feriados, vacaciones); los turnos fijos que caen ahí se saltean con 'cerrado'
+CREATE TABLE IF NOT EXISTS club_closures (
+  id         TEXT PRIMARY KEY,
+  club_id    TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+  starts_on  DATE NOT NULL,
+  ends_on    DATE NOT NULL,
+  kind       TEXT NOT NULL CHECK (kind IN ('closed', 'hours')),
+  open_time  TIME,
+  close_time TIME,
+  reason     TEXT NOT NULL,
+  created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CHECK (starts_on <= ends_on),
+  CHECK (kind = 'closed' OR (open_time IS NOT NULL AND close_time IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS idx_club_closures_club ON club_closures(club_id, ends_on);
+ALTER TABLE club_fixed_turn_skips ADD COLUMN IF NOT EXISTS closure_id TEXT REFERENCES club_closures(id) ON DELETE CASCADE;
+ALTER TABLE club_fixed_turn_skips DROP CONSTRAINT IF EXISTS club_fixed_turn_skips_kind_check;
+ALTER TABLE club_fixed_turn_skips ADD CONSTRAINT club_fixed_turn_skips_kind_check CHECK (kind IN ('salteada', 'aviso', 'liberada', 'cerrado'));

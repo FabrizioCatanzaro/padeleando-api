@@ -389,6 +389,13 @@ Route sizes are uneven on purpose: `groups.js` (~1.2k lines) and `tournaments.js
 - **Bar**: see [Bar del club](#bar-del-club).
 - **Offline queue**: sales and manual movements take `client_id` (`parseClientId`) and `queued_at` (`parseQueuedAt`: not in the future, at most 24 h old). `client_id` is unique per club (`uq_club_sales_client`, `uq_cash_movements_client`): a retry of something already saved answers 200 with `duplicate: true` and the current cash state, never a second charge. `queued_at` becomes `created_at`, never before the session opened. A queued sale whose prices changed still gets 409 `price_changed`.
 
+### Días especiales del club
+
+- `club_closures` (`starts_on`, `ends_on`, `kind` `closed`|`hours`, `open_time`, `close_time`, `reason`). Rules in `lib/clubClosures.js` (tested): `parseClosure`, `closureOn` (the last one loaded wins), `slotAllowed`, `bookingClosureError`, `closureTurnSkips`, `closureConflicts`. Routes in `routes/clubClosures.js`: `GET /clubs/:id/closures`, `POST` and `DELETE` (`requireClubClosures`: reservas or config). `GET /clubs/:id` adds `closures`.
+- `POST /clubs/:id/bookings` (the player's) answers 409 with the reason when a slot falls on a closed day or outside the special hours. The club's manual block is not checked: it decides.
+- Fixed turns that fall on a closure are skipped with a real row in `club_fixed_turn_skips`, kind `cerrado` and `closure_id` (ON DELETE CASCADE), so every reader of skips (agenda, court tabs, grid, reports, cron) needs no change. Creating or editing a fixed turn calls `applyClosureSkips`. An existing skip (an "aviso") is kept.
+- Creating one returns `conflicts`: bookings (confirmed or pending) left out, so the club decides. Nothing is cancelled by itself (Fabrizio, 2026-12-23).
+
 ### Reportes
 
 - `GET /clubs/:id/reports?from&to[&detail=1]` (`routes/clubReports.js`, `requireClubReports`: owner, admin or staff with `reportes`, Club plan). `parseReportRange`: the current month by default, never past today, 93 days at most. `previousRange`: the previous month up to the same day when the range starts on the 1st, otherwise the same number of days just before. One `Promise.all` of 12 queries; `lib/clubReports.js#buildReport` (pure, tested) does the rest.

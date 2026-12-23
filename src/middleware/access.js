@@ -167,5 +167,8 @@ export const requireClubCashWrite = clubGuard('caja', false, { needsPlan: true }
 // Estadísticas de ocupación: plan Club
 export const requireClubStats = clubGuard('reservas', true, { needsPlan: true });
 
+// Cierres y horarios especiales: quien maneja reservas o la configuración
+export const requireClubClosures = clubGuard(['reservas', 'config'], true);
+
 // Reportes de ventas, ocupación y caja: plan Club
 export const requireClubReports = clubGuard('reportes', false, { needsPlan: true });
