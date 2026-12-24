@@ -11,6 +11,7 @@ import { normalizeLive } from '../lib/live.js';
 import { missingProfileFields, PROFILE_CHECKLIST, profileZone } from '../lib/profile.js';
 import { parsePlanRequest } from '../lib/clubPlan.js';
 import { uid } from '../uid.js';
+import { loadAchievements, notifyAchievements } from '../lib/achievementsLoad.js';
 
 const router = Router();
 
@@ -272,6 +273,16 @@ router.get('/agenda', requireAuth, async (req, res, next) => {
       items: buildAgenda({ scheduled, brackets, friendlies, tournaments, from, to }),
       pending: { friendlies: pendingFriendlies, registrations: pendingRegistrations },
     });
+  } catch (err) { next(err); }
+});
+
+// Logros propios para Inicio. Avisa los que se consiguieron desde la última vez.
+router.get('/achievements', requireAuth, async (req, res, next) => {
+  try {
+    const sql = getDb();
+    const { achievements, known } = await loadAchievements(sql, req.user.id);
+    const unlocked = await notifyAchievements(sql, req.user.id, achievements, known);
+    res.json({ ...achievements, unlocked });
   } catch (err) { next(err); }
 });
 

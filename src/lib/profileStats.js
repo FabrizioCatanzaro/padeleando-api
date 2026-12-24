@@ -113,7 +113,7 @@ export function expandBracketMatches(rows) {
  * diferencia de games. Un empate en la cima cuenta como título para todos.
  * @param {Array} rows { tournament_id, mine, pj, pg, diff }
  */
-export function countLeagueTitles(rows) {
+export function leagueTitleIds(rows) {
   const byTournament = {};
   for (const r of rows) {
     if (r.pj <= 0) continue;
@@ -123,14 +123,26 @@ export function countLeagueTitles(rows) {
   // Mismo desempate que la tabla de la jornada (comparePairRows): victorias,
   // diferencia, % de victorias, games a favor. Empatados en todo, comparten título.
   const asRow = (p) => ({ points: p.pts ?? 0, wins: p.pg, diff: p.diff, played: p.pj, gf: p.gf ?? 0, pair_id: '' });
-  let titles = 0;
-  for (const players of Object.values(byTournament)) {
+  const titles = [];
+  for (const [id, players] of Object.entries(byTournament)) {
     const sorted = [...players].sort((a, b) => comparePairRows(asRow(a), asRow(b)));
     if (sorted[0].pg <= 0) continue;
     const won = sorted.some((p) => p.mine && comparePairRows(asRow(p), asRow(sorted[0])) === 0);
-    if (won) titles++;
+    if (won) titles.push(id);
   }
   return titles;
+}
+
+export const countLeagueTitles = (rows) => leagueTitleIds(rows).length;
+
+/** Partidos de torneo, de cuadro y amistosos juntos, del más nuevo al más viejo. */
+export function timeline(matchResults, bracketMatches, friendlyMatches) {
+  // Dentro de una misma fecha el cuadro va primero: se juega al cierre.
+  return [
+    ...matchResults.map((r) => ({ ...r, day: dayKey(r.played_at), bracket: false })),
+    ...bracketMatches.map((m) => ({ ...m, day: dayKey(m.played_at), bracket: true })),
+    ...friendlyMatches.map((m) => ({ ...m, day: dayKey(m.played_at), bracket: false, friendly: true })),
+  ].sort((a, b) => (a.day === b.day ? (b.bracket ? 1 : 0) - (a.bracket ? 1 : 0) : (a.day > b.day ? -1 : 1)));
 }
 
 /** Racha actual y máxima, sobre resultados ordenados del más reciente al más viejo. */

@@ -6,7 +6,7 @@ import { requireAuth, optionalAuth } from '../middleware/auth.js';
 import { getActiveSubscription } from './subscriptions.js';
 import { ANON_ID } from '../lib/deleteUser.js';
 import {
-  championCountsQuery, leagueTitleRowsQuery, matchListQuery, bracketRowsQuery, friendlyRowsQuery, tournamentSpanQuery,
+  championCountsQuery, matchResultsQuery, planSinceSql, leagueTitleRowsQuery, matchListQuery, bracketRowsQuery, friendlyRowsQuery, tournamentSpanQuery,
   matchPeopleQuery,
 } from '../lib/profileQueries.js';
 import { parseSignupFields } from '../lib/signup.js';
@@ -16,12 +16,14 @@ import { comparePairRows } from '../lib/tournamentLogic.js';
 import { gamesJoin, gamesPropios, esAjustado } from '../lib/games.js';
 import { hasStarted } from '../lib/registrations.js';
 import {
-  expandBracketMatches, countLeagueTitles, calcStreaks, mergeActivity, mergeFrequentPartners,
+  expandBracketMatches, countLeagueTitles, leagueTitleIds, calcStreaks, mergeActivity, mergeFrequentPartners,
   mergeWeekdayAndClub, countBlowouts, countSetStats, bracketStatsByUser, buildFollowRanking, dayKey,
   countBracketPlayed, expandFriendlyMatches, addFriendlyStatsByUser,
-  finalsSummary, tournamentSpan, recentMonthLimit, publicMatchList, peopleStats,
+  timeline, finalsSummary, tournamentSpan, recentMonthLimit, publicMatchList, peopleStats,
 } from '../lib/profileStats.js';
 import { PLAYER_PLANS, ORGANIZER_PLANS } from '../lib/planCatalog.js';
+import { buildAchievements, bracketTitles } from '../lib/achievements.js';
+import { arNow } from '../lib/friendlies.js';
 import { organizerQueries, buildOrganizer, championsByTournament } from '../lib/organizerProfile.js';
 
 // GET /api/groups — solo los del usuario autenticado
@@ -213,7 +215,8 @@ router.get('/user/:username', optionalAuth, async (req, res, next) => {
              EXISTS (
                SELECT 1 FROM subscriptions s
                WHERE s.user_id = u.id AND s.status = 'active' AND s.plan = ANY(${PLAYER_PLANS})
-             ) AS has_premium_row
+             ) AS has_premium_row,
+             ${planSinceSql(sql)} AS plan_since
       FROM users u
       WHERE u.username = ${req.params.username}
     `;
@@ -453,26 +456,7 @@ router.get('/user/:username', optionalAuth, async (req, res, next) => {
       ORDER BY DATE_TRUNC('month', m.played_at) ASC
     `,
 
-    sql`
-      SELECT
-        m.played_at,
-        m.sets,
-        m.sets_format,
-        CASE WHEN m.team1_p1 = p.id OR m.team1_p2 = p.id THEN m.score1 ELSE m.score2 END AS my_score,
-        CASE WHEN m.team1_p1 = p.id OR m.team1_p2 = p.id THEN m.score2 ELSE m.score1 END AS opp_score,
-        (m.team1_p1 = p.id OR m.team1_p2 = p.id) AS is_team1,
-        CASE
-          WHEN m.score1 > m.score2 AND (m.team1_p1 = p.id OR m.team1_p2 = p.id) THEN true
-          WHEN m.score2 > m.score1 AND (m.team2_p1 = p.id OR m.team2_p2 = p.id) THEN true
-          ELSE false
-        END AS won
-      FROM players p
-      JOIN matches m ON m.score1 <> m.score2 AND NOT m.walkover
-        AND (m.team1_p1 = p.id OR m.team1_p2 = p.id
-          OR m.team2_p1 = p.id OR m.team2_p2 = p.id)
-      WHERE p.user_id = ${owner.id}
-      ORDER BY m.played_at DESC, m.created_at DESC
-    `,
+    matchResultsQuery(sql, owner.id),
 
     // Campeón por cuadro = ganó la final (winner_id es un pair_id): americano, copa y liga con playoffs.
     championCountsQuery(sql, owner.id),
@@ -668,12 +652,7 @@ router.get('/user/:username', optionalAuth, async (req, res, next) => {
     const bracketGf      = bracketMatches.reduce((acc, m) => acc + gamesPropios(m)[0], 0);
     const bracketGc      = bracketMatches.reduce((acc, m) => acc + gamesPropios(m)[1], 0);
 
-    // Dentro de una misma fecha el cuadro va primero: se juega al cierre.
-    const streakRows = [
-      ...matchResults.map((r) => ({ won: r.won, day: dayKey(r.played_at), bracket: false })),
-      ...bracketMatches.map((m) => ({ won: m.result === 'win', day: dayKey(m.played_at), bracket: true })),
-      ...friendlyMatches.map((m) => ({ won: m.won, day: dayKey(m.played_at), bracket: false })),
-    ].sort((a, b) => (a.day === b.day ? (b.bracket ? 1 : 0) - (a.bracket ? 1 : 0) : (a.day > b.day ? -1 : 1)));
+    const streakRows = timeline(matchResults, bracketMatches, friendlyMatches);
     const { racha, racha_max: rachaMax } = calcStreaks(streakRows);
 
     // Se intercalan por fecha y se recorta al mismo tope de 20.
@@ -744,6 +723,18 @@ router.get('/user/:username', optionalAuth, async (req, res, next) => {
         + friendlyTight.filter((m) => m.won).length,
     };
 
+    // Los logros son del total: no dependen del filtro de origen.
+    const achievements = source !== 'todos' ? null : buildAchievements({
+      matches: [...streakRows].reverse(),
+      titles: [...bracketTitles(bracketRows), ...leagueTitleIds(leagueRows).map((id) => ({ tournament_id: id, format: 'liga', day: null }))],
+      tournaments: tournamentSpans,
+      organized: organizerRows,
+      organizedPlayers: organizerPlayers,
+      planSince: owner.plan_since,
+      isOwner,
+      today: arNow().date,
+    });
+
     // Veredicto final sobre las avanzadas, ya con la suscripción resuelta: si
     // wantAdvanced las trajo pero la suscripción resultó vencida, no salen.
     const isPremium    = PLAYER_PLANS.includes(sub.plan);
@@ -751,7 +742,7 @@ router.get('/user/:username', optionalAuth, async (req, res, next) => {
 
     // `has_premium_row` es un detalle interno de la decisión de arriba.
     const {
-      has_premium_row: _hasPremiumRow, birth_date: _birthDate, whatsapp: _whatsapp, whatsapp_public: _whatsappPublic,
+      has_premium_row: _hasPremiumRow, plan_since: _planSince, birth_date: _birthDate, whatsapp: _whatsapp, whatsapp_public: _whatsappPublic,
       instagram: _instagram, twitter: _twitter, facebook: _facebook, website: _website, ...ownerFields
     } = owner;
 
@@ -808,6 +799,7 @@ router.get('/user/:username', optionalAuth, async (req, res, next) => {
       recent_matches: publicRecent,
       frequent_partners: mergeFrequentPartners(frequentPartners, extraMatches),
       ...(withFriendlies && { amistosos: friendlyMatches.length }),
+      ...(achievements && { achievements }),
       ...(source === 'todos' && { organizer: buildOrganizer(organizerRows, organizerPlayers, {
         isOwner, champions: championsByTournament(organizerFinals, organizerLeagueRows),
       }) }),
