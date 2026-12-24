@@ -120,6 +120,7 @@ router.get('/live', requireAuth, async (req, res, next) => {
   try {
     const sql = getDb();
     const me = req.user.id;
+    const hoy = arNow().date;
     const rows = await sql`
       SELECT t.id, t.name, t.format, t.mode, t.group_id, g.name AS group_name, t.live_match,
              t.number_of_courts, t.club_id, c.courts AS club_courts,
@@ -141,9 +142,16 @@ router.get('/live', requireAuth, async (req, res, next) => {
         JOIN players p2 ON p2.id = sm.team1_p2 LEFT JOIN users u2 ON u2.id = p2.user_id
         JOIN players p3 ON p3.id = sm.team2_p1 LEFT JOIN users u3 ON u3.id = p3.user_id
         JOIN players p4 ON p4.id = sm.team2_p2 LEFT JOIN users u4 ON u4.id = p4.user_id
+        LEFT JOIN tournament_fechas f ON f.tournament_id = sm.tournament_id AND f.number = sm.round
         WHERE sm.tournament_id = t.id
           AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(t.live_match) e WHERE e->>'scheduledId' = sm.id)
-        ORDER BY sm.position, sm.scheduled_at NULLS LAST, sm.created_at
+        ORDER BY CASE
+                   WHEN sm.postponed AND (sm.scheduled_date IS NULL OR sm.scheduled_date > ${hoy}::date) THEN 3
+                   WHEN f.start_date > ${hoy}::date THEN 2
+                   WHEN COALESCE(f.end_date, f.start_date) < ${hoy}::date THEN 1
+                   ELSE 0
+                 END,
+                 sm.round NULLS LAST, sm.scheduled_date NULLS LAST, sm.scheduled_at NULLS LAST, sm.position, sm.created_at
         LIMIT 1
       ) n ON true
       WHERE t.status <> 'finished'

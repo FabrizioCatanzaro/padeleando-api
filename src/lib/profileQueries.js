@@ -1,4 +1,5 @@
 // Consultas que comparten el perfil público y el resumen de /api/me.
+import { gamesJoin } from './games.js';
 
 // Campeón por cuadro = ganó la final (winner_id es un pair_id): americano, copa y liga con playoffs.
 export function championCountsQuery(sql, userId) {
@@ -34,11 +35,11 @@ export function leagueTitleRowsQuery(sql, userId) {
         WHEN (m.team2_p1 = pl.id OR m.team2_p2 = pl.id) AND m.score2 > m.score1 THEN 1
         ELSE 0 END), 0)::int       AS pg,
       COALESCE(SUM(CASE
-        WHEN (m.team1_p1 = pl.id OR m.team1_p2 = pl.id) THEN m.score1 - m.score2
-        ELSE m.score2 - m.score1 END), 0)::int AS diff,
+        WHEN (m.team1_p1 = pl.id OR m.team1_p2 = pl.id) THEN gm.g1 - gm.g2
+        ELSE gm.g2 - gm.g1 END), 0)::int AS diff,
       COALESCE(SUM(CASE
-        WHEN (m.team1_p1 = pl.id OR m.team1_p2 = pl.id) THEN m.score1
-        ELSE m.score2 END), 0)::int AS gf,
+        WHEN (m.team1_p1 = pl.id OR m.team1_p2 = pl.id) THEN gm.g1
+        ELSE gm.g2 END), 0)::int AS gf,
       -- Puntos de la tabla: la derrota por W.O. no suma.
       COALESCE(SUM(CASE
         WHEN (m.team1_p1 = pl.id OR m.team1_p2 = pl.id) AND m.score1 > m.score2 THEN t.points_win
@@ -52,6 +53,7 @@ export function leagueTitleRowsQuery(sql, userId) {
       AND m.score1 <> m.score2
       AND (m.team1_p1 = pl.id OR m.team1_p2 = pl.id
         OR m.team2_p1 = pl.id OR m.team2_p2 = pl.id)
+    ${gamesJoin(sql)}
     WHERE t.status = 'finished'
       AND t.format = 'liga'
       AND t.bracket IS NULL

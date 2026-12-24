@@ -18,6 +18,7 @@ test('parseTabOpen', () => {
   assert.deepEqual(parseTabOpen({ table_number: 3, name: '  Carla ' }, { tables: 6 }), { tab: { kind: 'table', table_number: 3, name: 'Carla' } });
   assert.match(parseTabOpen({ table_number: 7 }, { tables: 6 }).error, /del 1 al 6/);
   assert.match(parseTabOpen({ table_number: 1 }, { tables: 0 }).error, /no tiene mesas/);
+  assert.deepEqual(parseTabOpen({ extra: true, name: 'Cumple' }, { tables: 0 }), { tab: { kind: 'table', table_number: null, extra: true, name: 'Cumple' } });
 });
 
 test('parseTabPayment', () => {

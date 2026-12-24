@@ -18,7 +18,10 @@ export function tabLabel(tab) {
 }
 
 /** Abrir una mesa: un número entre las mesas del club y un nombre opcional. */
+export const MAX_EXTRA_TABLES = 30;
+
 export function parseTabOpen(body, { tables = 0 } = {}) {
+  if (body?.extra === true) return { tab: { kind: 'table', table_number: null, extra: true, name: text(body?.name, 40) || null } };
   const n = Number(body?.table_number);
   if (!Number.isInteger(n) || n < 1 || n > tables) return { error: tables ? `Elegí una mesa del 1 al ${tables}` : 'El club no tiene mesas: cargalas en Configuración › Caja y bar' };
   return { tab: { kind: 'table', table_number: n, name: text(body?.name, 40) || null } };

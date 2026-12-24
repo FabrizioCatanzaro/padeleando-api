@@ -13,6 +13,7 @@ import { parseSignupFields } from '../lib/signup.js';
 import { publicProfileFields, ageFrom } from '../lib/profile.js';
 import { groupQuotaError } from '../lib/plan.js';
 import { comparePairRows } from '../lib/tournamentLogic.js';
+import { gamesJoin, gamesPropios, esAjustado } from '../lib/games.js';
 import { hasStarted } from '../lib/registrations.js';
 import {
   expandBracketMatches, countLeagueTitles, calcStreaks, mergeActivity, mergeFrequentPartners,
@@ -388,12 +389,12 @@ router.get('/user/:username', optionalAuth, async (req, res, next) => {
           ELSE 0 END), 0)::int                AS victorias,
         COUNT(DISTINCT CASE WHEN t.format = 'americano' THEN tp.tournament_id END)::int AS torneos_americanos,
         COALESCE(SUM(CASE
-          WHEN m.team1_p1 = p.id OR m.team1_p2 = p.id THEN m.score1
-          WHEN m.team2_p1 = p.id OR m.team2_p2 = p.id THEN m.score2
+          WHEN m.team1_p1 = p.id OR m.team1_p2 = p.id THEN gm.g1
+          WHEN m.team2_p1 = p.id OR m.team2_p2 = p.id THEN gm.g2
           ELSE 0 END), 0)::int AS games_favor,
         COALESCE(SUM(CASE
-          WHEN m.team1_p1 = p.id OR m.team1_p2 = p.id THEN m.score2
-          WHEN m.team2_p1 = p.id OR m.team2_p2 = p.id THEN m.score1
+          WHEN m.team1_p1 = p.id OR m.team1_p2 = p.id THEN gm.g2
+          WHEN m.team2_p1 = p.id OR m.team2_p2 = p.id THEN gm.g1
           ELSE 0 END), 0)::int AS games_contra,
         -- La duración no está en todos los partidos: se cuentan los que sí la tienen.
         COALESCE(SUM(m.duration_seconds), 0)::int AS segundos_jugados,
@@ -401,8 +402,8 @@ router.get('/user/:username', optionalAuth, async (req, res, next) => {
         -- Partidos definidos por un solo game.
         COUNT(DISTINCT CASE WHEN m.played_at >= DATE_TRUNC('month', CURRENT_DATE)
                             THEN tp.tournament_id END)::int AS torneos_este_mes,
-        COUNT(m.id) FILTER (WHERE ABS(m.score1 - m.score2) = 1)::int AS ajustados,
-        COUNT(m.id) FILTER (WHERE ABS(m.score1 - m.score2) = 1 AND (
+        COUNT(m.id) FILTER (WHERE ABS(gm.g1 - gm.g2) <= 1)::int AS ajustados,
+        COUNT(m.id) FILTER (WHERE ABS(gm.g1 - gm.g2) <= 1 AND (
           (m.score1 > m.score2 AND (m.team1_p1 = p.id OR m.team1_p2 = p.id)) OR
           (m.score2 > m.score1 AND (m.team2_p1 = p.id OR m.team2_p2 = p.id))
         ))::int AS ajustados_ganados
@@ -413,6 +414,7 @@ router.get('/user/:username', optionalAuth, async (req, res, next) => {
         AND m.score1 <> m.score2 AND NOT m.walkover
         AND (m.team1_p1 = p.id OR m.team1_p2 = p.id
           OR m.team2_p1 = p.id OR m.team2_p2 = p.id)
+      ${gamesJoin(sql)}
       WHERE p.user_id = ${owner.id}
     `,
 
@@ -663,8 +665,8 @@ router.get('/user/:username', optionalAuth, async (req, res, next) => {
     const bracketMatches = expandBracketMatches(bracketRows);
     const extraMatches   = [...bracketMatches, ...friendlyMatches];
     const bracketWins    = bracketMatches.filter((m) => m.result === 'win').length;
-    const bracketGf      = bracketMatches.reduce((acc, m) => acc + m.my_score, 0);
-    const bracketGc      = bracketMatches.reduce((acc, m) => acc + m.opp_score, 0);
+    const bracketGf      = bracketMatches.reduce((acc, m) => acc + gamesPropios(m)[0], 0);
+    const bracketGc      = bracketMatches.reduce((acc, m) => acc + gamesPropios(m)[1], 0);
 
     // Dentro de una misma fecha el cuadro va primero: se juega al cierre.
     const streakRows = [
@@ -712,14 +714,14 @@ router.get('/user/:username', optionalAuth, async (req, res, next) => {
 
     const bracketSeconds = bracketMatches.reduce((acc, m) => acc + (m.duration_seconds ?? 0), 0);
     const bracketTimed   = bracketMatches.filter((m) => (m.duration_seconds ?? 0) > 0).length;
-    const bracketTight   = bracketMatches.filter((m) => Math.abs(m.my_score - m.opp_score) === 1);
+    const bracketTight   = bracketMatches.filter(esAjustado);
 
     const blowouts = countBlowouts([...matchResults, ...extraMatches]);
     const setStats = countSetStats([...matchResults, ...extraMatches]);
     const followRanking = buildFollowRanking(
       followRows, addFriendlyStatsByUser(bracketStatsByUser(followBracketRows), followFriendlyRows), owner.id);
     const friendlyWins  = friendlyMatches.filter((m) => m.won).length;
-    const friendlyTight = friendlyMatches.filter((m) => Math.abs(m.my_score - m.opp_score) === 1);
+    const friendlyTight = friendlyMatches.filter(esAjustado);
 
     const base = playerStats ?? {
       torneos: 0, partidos: 0, victorias: 0, torneos_americanos: 0, games_favor: 0, games_contra: 0,
@@ -733,8 +735,8 @@ router.get('/user/:username', optionalAuth, async (req, res, next) => {
       ...base,
       partidos:     base.partidos     + bracketMatches.length + friendlyMatches.length,
       victorias:    base.victorias    + bracketWins + friendlyWins,
-      games_favor:  base.games_favor  + bracketGf + friendlyMatches.reduce((acc, m) => acc + m.my_score, 0),
-      games_contra: base.games_contra + bracketGc + friendlyMatches.reduce((acc, m) => acc + m.opp_score, 0),
+      games_favor:  base.games_favor  + bracketGf + friendlyMatches.reduce((acc, m) => acc + gamesPropios(m)[0], 0),
+      games_contra: base.games_contra + bracketGc + friendlyMatches.reduce((acc, m) => acc + gamesPropios(m)[1], 0),
       segundos_jugados:      base.segundos_jugados      + bracketSeconds,
       partidos_con_duracion: base.partidos_con_duracion + bracketTimed,
       ajustados:         base.ajustados         + bracketTight.length + friendlyTight.length,
@@ -1099,29 +1101,21 @@ router.get('/:groupId', optionalAuth, async (req, res, next) => {
     const [wins, allPairs, americanoPairs, transferRows, invitationRows, myPlayerRows, favRows,
            claimableRows] = await Promise.all([
       finishedIds.length ? sql`
-        SELECT tournament_id, player_id,
-               SUM(won)::int AS wins, SUM(diff)::int AS gdiff,
-               SUM(gf)::int AS gf, COUNT(*)::int AS played,
-               SUM(CASE WHEN won = 0 AND NOT walkover THEN 1 ELSE 0 END)::int AS lost
-        FROM (
-          -- Un marcador igualado no es un partido válido: el front tampoco lo cuenta.
-          SELECT tournament_id, team1_p1 AS player_id,
-                 (CASE WHEN score1 > score2 THEN 1 ELSE 0 END) AS won, score1 - score2 AS diff, score1 AS gf, walkover
-          FROM matches WHERE tournament_id = ANY(${finishedIds}) AND score1 <> score2
-          UNION ALL
-          SELECT tournament_id, team1_p2,
-                 (CASE WHEN score1 > score2 THEN 1 ELSE 0 END), score1 - score2, score1, walkover
-          FROM matches WHERE tournament_id = ANY(${finishedIds}) AND team1_p2 IS NOT NULL AND score1 <> score2
-          UNION ALL
-          SELECT tournament_id, team2_p1,
-                 (CASE WHEN score2 > score1 THEN 1 ELSE 0 END), score2 - score1, score2, walkover
-          FROM matches WHERE tournament_id = ANY(${finishedIds}) AND score1 <> score2
-          UNION ALL
-          SELECT tournament_id, team2_p2,
-                 (CASE WHEN score2 > score1 THEN 1 ELSE 0 END), score2 - score1, score2, walkover
-          FROM matches WHERE tournament_id = ANY(${finishedIds}) AND team2_p2 IS NOT NULL AND score1 <> score2
-        ) sub WHERE player_id IS NOT NULL
-        GROUP BY tournament_id, player_id
+        SELECT m.tournament_id, l.player_id,
+               SUM(CASE WHEN l.won THEN 1 ELSE 0 END)::int AS wins, SUM(l.gf - l.gc)::int AS gdiff,
+               SUM(l.gf)::int AS gf, COUNT(*)::int AS played,
+               SUM(CASE WHEN NOT l.won AND NOT m.walkover THEN 1 ELSE 0 END)::int AS lost
+        FROM matches m
+        ${gamesJoin(sql)}
+        CROSS JOIN LATERAL (VALUES
+          (m.team1_p1, m.score1 > m.score2, gm.g1, gm.g2),
+          (m.team1_p2, m.score1 > m.score2, gm.g1, gm.g2),
+          (m.team2_p1, m.score2 > m.score1, gm.g2, gm.g1),
+          (m.team2_p2, m.score2 > m.score1, gm.g2, gm.g1)
+        ) l(player_id, won, gf, gc)
+        -- Un marcador igualado no es un partido válido: el front tampoco lo cuenta.
+        WHERE m.tournament_id = ANY(${finishedIds}) AND m.score1 <> m.score2 AND l.player_id IS NOT NULL
+        GROUP BY m.tournament_id, l.player_id
       ` : [],
 
       pairsModeIds.length

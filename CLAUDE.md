@@ -135,7 +135,7 @@ Route sizes are uneven on purpose: `groups.js` (~1.2k lines) and `tournaments.js
 
 ### Authentication
 
-- Two cookies, both `httpOnly`: `access_token` (JWT, **1 h**) and `refresh_token` (**3 h**, opaque 40 random bytes). The refresh token is stored **hashed** (`sha256`) in `refresh_tokens` and rotated on every use — the plaintext never touches the database.
+- Two cookies, both `httpOnly`: `access_token` (JWT, **1 h**) and `refresh_token` (**6 h**, opaque 40 random bytes). The refresh token is stored **hashed** (`sha256`) in `refresh_tokens` and rotated on every use — the plaintext never touches the database.
 - `secure` and `sameSite: 'none'` only in production; `lax` in dev.
 - `requireAuth` populates `req.user` from the access token; `optionalAuth` does the same but never rejects — use it on public endpoints that show extra data to a logged-in viewer.
 - `requireAdmin` **re-reads `role` from the database** instead of trusting the JWT, so old tokens issued before the field existed don't grant access.
@@ -248,7 +248,7 @@ Route sizes are uneven on purpose: `groups.js` (~1.2k lines) and `tournaments.js
 - Saving the result closes the live entry: `POST /matches` and `PATCH /tournaments/:id/bracket/:matchId` accept `liveId`. They take `started_at` and the duration without pauses from the entry and remove it.
 - `matches.scheduled_date` and `scheduled_at` keep what the organizer scheduled: `POST /matches` and the W.O. of a withdrawal copy them from the fixture row before deleting it. The cards show them over the real start. `played_at` is never later than the scheduled day.
 - `matches.started_at` and `started_at` on each bracket node number the matches in the order they were played. Older rows have none: the client falls back to `created_at`.
-- `GET /me/live`: live entries of the tournaments the user manages, with the court data for their labels, `played` (matches and bracket nodes played without W.O., to number the live ones) and `next`, the first fixture match not already live, with ids and names. `/me/summary` returns `live` (count) so the client only asks when there is something.
+- `GET /me/live`: live entries of the tournaments the user manages, with the court data for their labels, `played` (matches and bracket nodes played without W.O., to number the live ones) and `next`, the first fixture match not already live (the fecha in play goes first, mirror of the front's `utils/cola.js`), with ids and names. `/me/summary` returns `live` (count) so the client only asks when there is something.
 - The old `PATCH /tournaments/:id/live` (whole array from the organizer's browser) is gone: a stale tab could overwrite the scores.
 
 ### Me y Padeleros
@@ -389,6 +389,17 @@ Route sizes are uneven on purpose: `groups.js` (~1.2k lines) and `tournaments.js
 - **Bar**: see [Bar del club](#bar-del-club).
 - **Offline queue**: sales and manual movements take `client_id` (`parseClientId`) and `queued_at` (`parseQueuedAt`: not in the future, at most 24 h old). `client_id` is unique per club (`uq_club_sales_client`, `uq_cash_movements_client`): a retry of something already saved answers 200 with `duplicate: true` and the current cash state, never a second charge. `queued_at` becomes `created_at`, never before the session opened. A queued sale whose prices changed still gets 409 `price_changed`.
 
+### Calendario de reservas
+
+- `GET /clubs/:id/bookings/calendar?from&to` (`routes/fixedTurns.js`, booking managers, 62 days at most, `no-store`): the booking rows of the range with everything the detail needs (who created and decided, payment, deposit, balance, refunds, the court tab) and the fixed-turn dates that block (`blocksDate`), in one round of three queries.
+
+### Días especiales del club
+
+- `club_closures` (`starts_on`, `ends_on`, `kind` `closed`|`hours`, `open_time`, `close_time`, `reason`). Rules in `lib/clubClosures.js` (tested): `parseClosure`, `closureOn` (the last one loaded wins), `slotAllowed`, `bookingClosureError`, `closureTurnSkips`, `closureConflicts`. Routes in `routes/clubClosures.js`: `GET /clubs/:id/closures`, `POST` and `DELETE` (`requireClubClosures`: reservas or config). `GET /clubs/:id` adds `closures`.
+- `POST /clubs/:id/bookings` (the player's) answers 409 with the reason when a slot falls on a closed day or outside the special hours. The club's manual block is not checked: it decides.
+- Fixed turns that fall on a closure are skipped with a real row in `club_fixed_turn_skips`, kind `cerrado` and `closure_id` (ON DELETE CASCADE), so every reader of skips (agenda, court tabs, grid, reports, cron) needs no change. Creating or editing a fixed turn calls `applyClosureSkips`. An existing skip (an "aviso") is kept.
+- Creating one returns `conflicts`: bookings (confirmed or pending) left out, so the club decides. Nothing is cancelled by itself (Fabrizio, 2026-12-23).
+
 ### Reportes
 
 - `GET /clubs/:id/reports?from&to[&detail=1]` (`routes/clubReports.js`, `requireClubReports`: owner, admin or staff with `reportes`, Club plan). `parseReportRange`: the current month by default, never past today, 93 days at most. `previousRange`: the previous month up to the same day when the range starts on the 1st, otherwise the same number of days just before. One `Promise.all` of 12 queries; `lib/clubReports.js#buildReport` (pure, tested) does the rest.
@@ -443,7 +454,11 @@ Route sizes are uneven on purpose: `groups.js` (~1.2k lines) and `tournaments.js
 
 ### Notifications
 
-In-app notifications are plain `INSERT INTO notifications (id, user_id, type, actor_id, entity_id, …)` at the point of the event — there is no helper module. Follow the shape used by the nearest existing case (`collaborators.js`, `join-requests.js`, `follows.js`). The one exception is `friendly_reminder`, generated on read in `GET /notifications/count` (see Amistosos). Admin broadcasts carry a Markdown subset rendered identically in the bell and in the email (`lib/richText.js`).
+In-app notifications are plain `INSERT INTO notifications (id, user_id, type, actor_id, entity_id, …)` at the point of the event — there is no general helper module. Follow the shape used by the nearest existing case (`collaborators.js`, `join-requests.js`, `follows.js`). The one exception is `friendly_reminder`, generated on read in `GET /notifications/count` (see Amistosos).
+
+`match_scheduled` (`lib/matchNotif.js`, tests in `test/matchNotif.test.js`) tells the players with an account about their matches: scheduled or changed (`POST`/`PATCH /scheduled`, `programar` in the bracket), postponed, a new fecha, a court on a live match, and reaching a bracket match that was already scheduled (`avisosDeAvance`). `notifyMatches` never throws and is called without awaiting. The body is JSON (`ref`, `kind`, `date`, `time`, `court`, `round`, `phase`, `rival`), the front writes the text. An unread one for the same match is replaced; the actor, past dates and finished tournaments get none, and the rivals stay out while the roster is hidden. Players opt out with `users.notify_matches` (Editar perfil › Avisos). Generating the americano previa doesn't notify: it sets no day, time or court.
+
+Admin broadcasts carry a Markdown subset rendered identically in the bell and in the email (`lib/richText.js`).
 
 ---
 

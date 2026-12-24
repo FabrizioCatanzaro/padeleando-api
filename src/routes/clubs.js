@@ -1,3 +1,5 @@
+import { closuresQuery } from './clubClosures.js';
+import { bookingClosureError } from '../lib/clubClosures.js';
 import { Router } from 'express';
 import jwt from 'jsonwebtoken';
 import { MercadoPagoConfig, Preference, Payment } from 'mercadopago';
@@ -529,7 +531,7 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
     // ve también las deshabilitadas temporalmente, para poder reactivarlas).
     // Filtrar por gestión exacta requiere saber owner_id, que recién se sabe
     // con `club` resuelto -- se filtra en JS un poco más abajo.
-    const [[club], [agg], brackets, courtsList, [pendingBookings], photos, [follows], priceBands, [staff]] = await Promise.all([
+    const [[club], [agg], brackets, courtsList, [pendingBookings], photos, [follows], priceBands, [staff], closures] = await Promise.all([
       sql`
         SELECT c.id, c.name, c.photo_url, c.header_url, c.social_links,
         c.contact_phone, c.contact_whatsapp,
@@ -599,6 +601,7 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
       `,
       bandsQuery(sql, req.params.id),
       sql`SELECT perms FROM club_staff WHERE club_id = ${req.params.id} AND user_id = ${viewerId}`,
+      closuresQuery(sql, req.params.id, todayStr()),
     ]);
 
     if (!club) return res.status(404).json({ error: 'Club no encontrado' });
@@ -620,6 +623,7 @@ router.get('/:id', optionalAuth, async (req, res, next) => {
       is_following: !!follows?.mine,
       courts_list,
       price_bands: priceBands,
+      closures,
       can_manage: isManager,
       viewer_perms: club.is_owner ? STAFF_PERMS : perms,
       can_manage_bookings: canManageBookings,
@@ -1790,7 +1794,7 @@ router.post('/:id/bookings', optionalAuth, async (req, res, next) => {
     if (!isValidDateStr(req.body?.date)) return res.status(400).json({ error: 'Fecha inválida' });
 
     const sql = getDb();
-    const [[club]] = await Promise.all([
+    const [[club], , closures] = await Promise.all([
       sql`
         SELECT c.id, c.name, c.owner_id, c.slot_minutes, c.mp_access_token, c.booking_horizon_days,
                c.booking_auto_confirm, c.booking_pay_full, c.booking_pay_deposit, c.booking_deposit_type,
@@ -1799,11 +1803,14 @@ router.post('/:id/bookings', optionalAuth, async (req, res, next) => {
         FROM clubs c WHERE c.id = ${req.params.id}
       `,
       expireHolds(sql, req.params.id),
+      closuresQuery(sql, req.params.id, todayStr()),
     ]);
     if (!club) return res.status(404).json({ error: 'Club no encontrado' });
 
     const { items, error: slotsError } = expandBookingSlots(req.body.date, req.body?.slots, club.slot_minutes, MAX_SLOTS_PER_BOOKING);
     if (slotsError) return res.status(400).json({ error: slotsError });
+    const closed = bookingClosureError(closures, items.map((it) => ({ ...it, duration_minutes: club.slot_minutes })));
+    if (closed) return res.status(409).json({ error: closed });
     if (!withinHorizon(req.body.date, items[0].start_time, todayStr(), club.booking_horizon_days)) {
       return res.status(400).json({ error: `Sólo se puede reservar dentro de los próximos ${club.booking_horizon_days} días` });
     }
