@@ -1,5 +1,6 @@
 // Consultas que comparten el perfil público y el resumen de /api/me.
 import { gamesJoin } from './games.js';
+import { PAID_PLANS } from './planCatalog.js';
 
 // Campeón por cuadro = ganó la final (winner_id es un pair_id): americano, copa y liga con playoffs.
 export function championCountsQuery(sql, userId) {
@@ -315,3 +316,40 @@ export function playedRowsQueries(sql, userId) {
       `,
   ];
 }
+
+/** Todos los partidos de torneo del usuario, sin W.O., del más nuevo al más viejo. */
+export function matchResultsQuery(sql, userId) {
+  return sql`
+    SELECT
+      m.played_at,
+      m.sets,
+      m.sets_format,
+      CASE WHEN m.team1_p1 = p.id OR m.team1_p2 = p.id THEN m.score1 ELSE m.score2 END AS my_score,
+      CASE WHEN m.team1_p1 = p.id OR m.team1_p2 = p.id THEN m.score2 ELSE m.score1 END AS opp_score,
+      (m.team1_p1 = p.id OR m.team1_p2 = p.id) AS is_team1,
+      t.club_id,
+      COALESCE(partner.user_id, partner.id) AS partner_key,
+      CASE
+        WHEN m.score1 > m.score2 AND (m.team1_p1 = p.id OR m.team1_p2 = p.id) THEN true
+        WHEN m.score2 > m.score1 AND (m.team2_p1 = p.id OR m.team2_p2 = p.id) THEN true
+        ELSE false
+      END AS won
+    FROM players p
+    JOIN matches m ON m.score1 <> m.score2 AND NOT m.walkover
+      AND (m.team1_p1 = p.id OR m.team1_p2 = p.id
+        OR m.team2_p1 = p.id OR m.team2_p2 = p.id)
+    JOIN tournaments t ON t.id = m.tournament_id
+    LEFT JOIN players partner ON partner.id = CASE
+      WHEN m.team1_p1 = p.id THEN m.team1_p2 WHEN m.team1_p2 = p.id THEN m.team1_p1
+      WHEN m.team2_p1 = p.id THEN m.team2_p2 ELSE m.team2_p1 END
+    WHERE p.user_id = ${userId}
+    ORDER BY m.played_at DESC, m.created_at DESC
+  `;
+}
+
+/** Primer plan comprado de `u`: ni pruebas, ni planes regalados, ni pagos sin terminar. */
+export const planSinceSql = (sql) => sql`(
+  SELECT MIN(s.starts_at) FROM subscriptions s
+  WHERE s.user_id = u.id AND s.plan = ANY(${PAID_PLANS}) AND s.status <> 'pending'
+    AND s.billing_period <> 'trial'
+    AND (s.mp_preapproval_id IS NOT NULL OR s.plan = 'club'))`;

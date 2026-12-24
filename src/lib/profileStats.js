@@ -135,6 +135,16 @@ export function leagueTitleIds(rows) {
 
 export const countLeagueTitles = (rows) => leagueTitleIds(rows).length;
 
+/** Partidos de torneo, de cuadro y amistosos juntos, del más nuevo al más viejo. */
+export function timeline(matchResults, bracketMatches, friendlyMatches) {
+  // Dentro de una misma fecha el cuadro va primero: se juega al cierre.
+  return [
+    ...matchResults.map((r) => ({ ...r, day: dayKey(r.played_at), bracket: false })),
+    ...bracketMatches.map((m) => ({ ...m, day: dayKey(m.played_at), bracket: true })),
+    ...friendlyMatches.map((m) => ({ ...m, day: dayKey(m.played_at), bracket: false, friendly: true })),
+  ].sort((a, b) => (a.day === b.day ? (b.bracket ? 1 : 0) - (a.bracket ? 1 : 0) : (a.day > b.day ? -1 : 1)));
+}
+
 /** Racha actual y máxima, sobre resultados ordenados del más reciente al más viejo. */
 export function calcStreaks(results) {
   let racha = 0, rachaMax = 0, streak = 0, currentDone = false;

@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ACHIEVEMENTS, buildAchievements, bracketTitles } from '../src/lib/achievements.js';
+import { newKeys } from '../src/lib/achievementsLoad.js';
 
 const TODAY = '2026-12-24';
 const m = (day, won, extra = {}) => ({ day, won, my_score: won ? 6 : 3, opp_score: won ? 3 : 6, is_team1: true, ...extra });
@@ -47,10 +48,10 @@ test('remontada: con los sets guardados desde el otro equipo', () => {
   assert.equal(build({ matches: [match] }).by.remontada.earned, true);
 });
 
-test('maestro del clutch: 10 con 7-6 en el tercero, sin importar el primer set', () => {
+test('master en clutch: 10 con 7-6 en el tercero, sin importar el primer set', () => {
   const uno = tres('2026-05-01', [[6, 4], [2, 6], [7, 6]]);
-  assert.deepEqual(build({ matches: Array(9).fill(uno) }).by.maestro_clutch.progress, [9, 10]);
-  assert.equal(build({ matches: Array(10).fill(uno) }).by.maestro_clutch.earned, true);
+  assert.deepEqual(build({ matches: Array(9).fill(uno) }).by.master_clutch.progress, [9, 10]);
+  assert.equal(build({ matches: Array(10).fill(uno) }).by.master_clutch.earned, true);
 });
 
 test('bicicleta y zapatero', () => {
@@ -123,4 +124,10 @@ test('visitante: sólo los conseguidos, sin avance; Padelero no suma al total', 
   assert.deepEqual(r.items.map((i) => i.key), ['primer_partido', 'primera_victoria', 'padelero']);
   assert.ok(r.items.every((i) => i.earned && i.progress === null));
   assert.equal(r.earned, 2);
+});
+
+test('avisa solo los conseguidos que no se avisaron', () => {
+  const items = [{ key: 'habitual', earned: true }, { key: 'diegui', earned: true }, { key: 'leyenda', earned: false }];
+  assert.deepEqual(newKeys({ items }, ['habitual']), ['diegui']);
+  assert.deepEqual(newKeys({ items }, ['habitual', 'diegui', 'zapatero']), []);
 });

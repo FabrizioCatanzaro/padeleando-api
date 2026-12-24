@@ -223,9 +223,10 @@ Route sizes are uneven on purpose: `groups.js` (~1.2k lines) and `tournaments.js
 ### Logros
 
 - `lib/achievements.js` is pure (tests in `test/achievements.test.js`): `buildAchievements` takes the history that `GET /groups/user/:username` already loads and returns `{ earned, total, items }`. It adds no query and nothing is stored, so correcting a result corrects the achievement.
+- `GET /me/achievements` (`lib/achievementsLoad.js`) builds the same result for Inicio with only the queries it needs, and creates one `achievement_unlocked` notification for the earned ones missing in `user_achievements` (body JSON: `keys`, `first`). `first` marks the batch of the previous history. That table only remembers what was notified: a row stays when a correction takes the achievement away, so it never notifies twice, and the insert is what keeps two tabs from duplicating the notification.
 - `earned` and `total` cover the 31 for players. The organizer ones only exist for whoever organized, and Padelero (`plan_since`) never adds to the total. Pending ones and their progress go only to the owner.
 - `plan_since` is the first paid subscription: with `mp_preapproval_id`, or a Club plan. Trials, gifts and pending payments don't count.
-- Remontada needs the first set lost and 7-6 in the third; Maestro del Clutch needs 7-6 in the third, ten times. 7-5 is not a tiebreak.
+- Remontada needs the first set lost and 7-6 in the third; Master en Clutch needs 7-6 in the third, ten times. 7-5 is not a tiebreak.
 - Mes soñado is given only once the month is over. Titles take the day of the tournament's last match and only count finished tournaments.
 
 ### Cobro online de inscripciones
@@ -462,7 +463,7 @@ Route sizes are uneven on purpose: `groups.js` (~1.2k lines) and `tournaments.js
 
 ### Notifications
 
-In-app notifications are plain `INSERT INTO notifications (id, user_id, type, actor_id, entity_id, …)` at the point of the event — there is no general helper module. Follow the shape used by the nearest existing case (`collaborators.js`, `join-requests.js`, `follows.js`). The one exception is `friendly_reminder`, generated on read in `GET /notifications/count` (see Amistosos).
+In-app notifications are plain `INSERT INTO notifications (id, user_id, type, actor_id, entity_id, …)` at the point of the event — there is no general helper module. Follow the shape used by the nearest existing case (`collaborators.js`, `join-requests.js`, `follows.js`). The exceptions are `friendly_reminder`, generated on read in `GET /notifications/count` (see Amistosos), and `achievement_unlocked`, in `GET /me/achievements` (see Logros).
 
 `match_scheduled` (`lib/matchNotif.js`, tests in `test/matchNotif.test.js`) tells the players with an account about their matches: scheduled or changed (`POST`/`PATCH /scheduled`, `programar` in the bracket), postponed, a new fecha, a court on a live match, and reaching a bracket match that was already scheduled (`avisosDeAvance`). `notifyMatches` never throws and is called without awaiting. The body is JSON (`ref`, `kind`, `date`, `time`, `court`, `round`, `phase`, `rival`), the front writes the text. An unread one for the same match is replaced; the actor, past dates and finished tournaments get none, and the rivals stay out while the roster is hidden. Players opt out with `users.notify_matches` (Editar perfil › Avisos). Generating the americano previa doesn't notify: it sets no day, time or court.
 
