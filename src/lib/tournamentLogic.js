@@ -3,6 +3,7 @@
 // guardan. Vive aparte de routes/tournaments.js para poder testearla
 // (test/tournamentLogic.test.js).
 import { MAX_PREVIA_MATCHES } from './fixture.js';
+import { gamesDe } from './games.js';
 
 // W.O.: la pareja que se retira pierde 6-0 (decisión de Fabri, 2026-11-07).
 export const WALKOVER_WIN  = 6;
@@ -308,7 +309,8 @@ export function computeStandings(pairs, matches, { win = 3, loss = 0 } = {}) {
           if (won) wins++;
           // La derrota por W.O. no suma los puntos de derrota.
           else if (!m.walkover) losses++;
-          gf += isTeam1 ? s1 : s2; gc += isTeam1 ? s2 : s1;
+          const [g1, g2] = gamesDe(m);
+          gf += isTeam1 ? g1 : g2; gc += isTeam1 ? g2 : g1;
         }
       }
       return {
