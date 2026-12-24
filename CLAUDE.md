@@ -220,6 +220,14 @@ Route sizes are uneven on purpose: `groups.js` (~1.2k lines) and `tournaments.js
 - Google: `POST /auth/me/google` connects the account in session (409 if that Google account belongs to someone else) and stores `google_email`; `DELETE /auth/me/google` answers 409 without a password. The password changes only by the reset email: `PATCH /auth/me` no longer takes `current_password`/`new_password`.
 - Organizer contacts for signups come from `owner_profile` (`{ whatsapp, instagram }`, WhatsApp only when public), built in SQL wherever `owner_social_links` used to be.
 
+### Logros
+
+- `lib/achievements.js` is pure (tests in `test/achievements.test.js`): `buildAchievements` takes the history that `GET /groups/user/:username` already loads and returns `{ earned, total, items }`. It adds no query and nothing is stored, so correcting a result corrects the achievement.
+- `earned` and `total` cover the 31 for players. The organizer ones only exist for whoever organized, and Padelero (`plan_since`) never adds to the total. Pending ones and their progress go only to the owner.
+- `plan_since` is the first paid subscription: with `mp_preapproval_id`, or a Club plan. Trials, gifts and pending payments don't count.
+- Remontada needs the first set lost and 7-6 in the third; Maestro del Clutch needs 7-6 in the third, ten times. 7-5 is not a tiebreak.
+- Mes soñado is given only once the month is over. Titles take the day of the tournament's last match and only count finished tournaments.
+
 ### Cobro online de inscripciones
 
 - Optional per tournament (`tournaments.signup_online`, `signup_fee_payer`, `signup_payment_note`), no inheritance from the category. It needs the category **owner's** Mercado Pago, linked by OAuth with the same application as the clubs: `users.mp_*` (never in the session), `routes/payments.js` (`GET /api/payments/mp`, `/mp/connect`, `DELETE /mp/connect`). The clubs callback handles both: a state with `userId` is an organizer. `lib/mpAccount.js` renews the token after 150 days.

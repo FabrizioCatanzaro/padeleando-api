@@ -160,6 +160,7 @@ export function bracketRowsQuery(sql, { ownerId, viewerId, isOwner }) {
         t.group_id,
         t.name      AS tournament_name,
         t.format    AS tournament_format,
+        t.status    AS tournament_status,
         g.name      AS group_name,
         t.club_id,
         COALESCE(t.event_date, t.created_at::date)::text AS day,
