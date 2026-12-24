@@ -248,7 +248,7 @@ Route sizes are uneven on purpose: `groups.js` (~1.2k lines) and `tournaments.js
 - Saving the result closes the live entry: `POST /matches` and `PATCH /tournaments/:id/bracket/:matchId` accept `liveId`. They take `started_at` and the duration without pauses from the entry and remove it.
 - `matches.scheduled_date` and `scheduled_at` keep what the organizer scheduled: `POST /matches` and the W.O. of a withdrawal copy them from the fixture row before deleting it. The cards show them over the real start. `played_at` is never later than the scheduled day.
 - `matches.started_at` and `started_at` on each bracket node number the matches in the order they were played. Older rows have none: the client falls back to `created_at`.
-- `GET /me/live`: live entries of the tournaments the user manages, with the court data for their labels, `played` (matches and bracket nodes played without W.O., to number the live ones) and `next`, the first fixture match not already live, with ids and names. `/me/summary` returns `live` (count) so the client only asks when there is something.
+- `GET /me/live`: live entries of the tournaments the user manages, with the court data for their labels, `played` (matches and bracket nodes played without W.O., to number the live ones) and `next`, the first fixture match not already live (the fecha in play goes first, mirror of the front's `utils/cola.js`), with ids and names. `/me/summary` returns `live` (count) so the client only asks when there is something.
 - The old `PATCH /tournaments/:id/live` (whole array from the organizer's browser) is gone: a stale tab could overwrite the scores.
 
 ### Me y Padeleros
@@ -454,7 +454,11 @@ Route sizes are uneven on purpose: `groups.js` (~1.2k lines) and `tournaments.js
 
 ### Notifications
 
-In-app notifications are plain `INSERT INTO notifications (id, user_id, type, actor_id, entity_id, …)` at the point of the event — there is no helper module. Follow the shape used by the nearest existing case (`collaborators.js`, `join-requests.js`, `follows.js`). The one exception is `friendly_reminder`, generated on read in `GET /notifications/count` (see Amistosos). Admin broadcasts carry a Markdown subset rendered identically in the bell and in the email (`lib/richText.js`).
+In-app notifications are plain `INSERT INTO notifications (id, user_id, type, actor_id, entity_id, …)` at the point of the event — there is no general helper module. Follow the shape used by the nearest existing case (`collaborators.js`, `join-requests.js`, `follows.js`). The one exception is `friendly_reminder`, generated on read in `GET /notifications/count` (see Amistosos).
+
+`match_scheduled` (`lib/matchNotif.js`, tests in `test/matchNotif.test.js`) tells the players with an account about their matches: scheduled or changed (`POST`/`PATCH /scheduled`, `programar` in the bracket), postponed, a new fecha, a court on a live match, and reaching a bracket match that was already scheduled (`avisosDeAvance`). `notifyMatches` never throws and is called without awaiting. The body is JSON (`ref`, `kind`, `date`, `time`, `court`, `round`, `phase`, `rival`), the front writes the text. An unread one for the same match is replaced; the actor, past dates and finished tournaments get none, and the rivals stay out while the roster is hidden. Players opt out with `users.notify_matches` (Editar perfil › Avisos). Generating the americano previa doesn't notify: it sets no day, time or court.
+
+Admin broadcasts carry a Markdown subset rendered identically in the bell and in the email (`lib/richText.js`).
 
 ---
 

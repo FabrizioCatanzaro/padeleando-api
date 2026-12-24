@@ -28,6 +28,7 @@ import { PLAYER_PLANS, ORGANIZER_PLANS } from '../lib/planCatalog.js';
 import { onlinePriceError, depositError } from '../lib/commission.js';
 import { normalizeLive, parseLiveStart, liveConflict, applyLiveOps, finishData } from '../lib/live.js';
 import { mutateLive } from '../lib/liveStore.js';
+import { notifyMatches, deProgramado, deVivo, avisoDeCruce, avisosDeAvance, hoyArgentina } from '../lib/matchNotif.js';
 import { settlementBlockError } from '../lib/settlements.js';
 
 const router = Router();
@@ -801,6 +802,20 @@ const liveReply = (res, r, status = 200) => (r.error
   ? res.status(r.status).json({ error: r.error })
   : res.status(status).json({ live_match: r.list, entry: r.entry }));
 
+// Avisa a los jugadores cuando su partido en vivo recibe una cancha.
+function avisarCancha(req, r, antes = null) {
+  if (r.error || r.entry?.court == null) return;
+  if (antes && antes.court === r.entry.court && antes.courtId === r.entry.courtId) return;
+  void notifyMatches(getDb(), req.params.id, req.user.id, [deVivo(r.entry)]);
+}
+
+// Avisa los cruces nuevos de una fecha; si la fecha ya pasó, se está cargando después.
+function avisarFecha(req, fecha, rows) {
+  if (String(fecha.end_date ?? fecha.start_date).slice(0, 10) < hoyArgentina()) return;
+  void notifyMatches(getDb(), req.params.id, req.user.id,
+    rows.map((row) => ({ ...deProgramado(row, 'fecha'), date: String(fecha.start_date).slice(0, 10) })));
+}
+
 // POST /api/tournaments/:id/live: empieza un partido; con start false queda en cancha.
 router.post('/:id/live', requireAuth, requireTournamentManage, async (req, res, next) => {
   try {
@@ -811,6 +826,7 @@ router.post('/:id/live', requireAuth, requireTournamentManage, async (req, res, 
       if (conflict) return { status: 409, error: conflict };
       return { list: [...list, parsed.entry], entry: parsed.entry };
     });
+    avisarCancha(req, r);
     liveReply(res, r, 201);
   } catch (err) { next(err); }
 });
@@ -818,13 +834,16 @@ router.post('/:id/live', requireAuth, requireTournamentManage, async (req, res, 
 // PATCH /api/tournaments/:id/live/:entryId: { ops } con games, sets, reloj y cancha.
 router.patch('/:id/live/:entryId', requireAuth, requireTournamentManage, async (req, res, next) => {
   try {
+    let antes = null;
     const r = await mutateLive(getDb(), req.params.id, (list, now) => {
       const i = list.findIndex((e) => e.id === req.params.entryId);
       if (i === -1) return { status: 404, error: 'El partido ya no está en juego' };
+      antes = { court: list[i].court, courtId: list[i].courtId };
       const applied = applyLiveOps(list[i], req.body?.ops ?? req.body?.op, now);
       if (applied.error) return applied;
       return { list: list.map((e, j) => (j === i ? applied.entry : e)), entry: applied.entry };
     });
+    avisarCancha(req, r, antes);
     liveReply(res, r);
   } catch (err) { next(err); }
 });
@@ -976,6 +995,7 @@ router.post('/:id/fechas', requireAuth, requireTournamentManage, async (req, res
     });
 
     if (result.error) return res.status(result.status).json({ error: result.error, errors: result.errors });
+    if (!result.preview) avisarFecha(req, result.fecha, result.scheduled_matches);
     res.status(result.preview ? 200 : 201).json(result);
   } catch (err) { next(err); }
 });
@@ -1008,6 +1028,7 @@ router.put('/:id/fechas/:number', requireAuth, requireTournamentManage, async (r
       if (dateErr) return { status: 400, error: dateErr };
 
       let plan = {};
+      let previos = null;
       if (proposed !== undefined) {
         if (ctx.matches.some((m) => m.round === number)) {
           return { status: 409, error: 'Esta fecha ya tiene partidos jugados: sus cruces no se cambian' };
@@ -1031,6 +1052,7 @@ router.put('/:id/fechas/:number', requireAuth, requireTournamentManage, async (r
         if (toDelete.length) {
           await client.query('DELETE FROM scheduled_matches WHERE id = ANY($1::text[])', [toDelete]);
         }
+        previos = own.map((r) => r.id);
         const toInsert = proposed.filter(([a, b]) => !keepKeys.has(k(a, b)));
         await insertFechaCrosses(client, id, number, toInsert, ctx.pairs, own.length);
         plan = { libres: v.libres, completable: v.completable, warnings: v.warnings };
@@ -1040,11 +1062,13 @@ router.put('/:id/fechas/:number', requireAuth, requireTournamentManage, async (r
         `UPDATE tournament_fechas SET start_date = $1, end_date = $2 WHERE id = $3 RETURNING ${FECHA_COLS}`,
         [start, end || null, fecha.id]
       );
-      return { fecha: updated, scheduled_matches: await fechaScheduled(client, id, number), ...plan };
+      return { previos, data: { fecha: updated, scheduled_matches: await fechaScheduled(client, id, number), ...plan } };
     });
 
     if (result.error) return res.status(result.status).json({ error: result.error, errors: result.errors });
-    res.json(result);
+    const { previos, data } = result;
+    if (previos) avisarFecha(req, data.fecha, data.scheduled_matches.filter((r) => !previos.includes(r.id)));
+    res.json(data);
   } catch (err) { next(err); }
 });
 
@@ -1429,13 +1453,16 @@ router.patch('/:id/bracket/:matchId/programar', requireAuth, requireTournamentMa
       const cuadro = structuredClone(t.cuadro);
       const match = findBracketMatch(cuadro, req.params.matchId);
       if (!match) return { status: 404, error: 'Partido de cuadro no encontrado' };
+      const antes = match.programado;
       match.programado = date || time || court != null || court_id != null ? { date, time, court, court_id } : null;
       const { rows: [saved] } = await client.query(
         `UPDATE tournaments SET ${col} = $1::jsonb WHERE id = $2 RETURNING *`, [JSON.stringify(cuadro), req.params.id]
       );
-      return { saved };
+      return { saved, antes };
     });
     if (result.error) return res.status(result.status).json({ error: result.error });
+    const aviso = avisoDeCruce(result.saved[col], req.params.matchId, result.antes, { plata: col === 'bracket_plata', hoy: hoyArgentina() });
+    if (aviso) void notifyMatches(getDb(), req.params.id, req.user.id, [aviso]);
     res.json(result.saved);
   } catch (err) { next(err); }
 });
@@ -1625,10 +1652,12 @@ router.patch('/:id/bracket/:matchId', requireAuth, requireTournamentManage, asyn
          WHERE id = $2 RETURNING *`,
         [JSON.stringify(updated), req.params.id, !!enVivo, restante?.length ? JSON.stringify(restante) : null]
       );
-      return { saved, bracket: updated };
+      return { saved, bracket: updated, antes: tournament[col] };
     });
 
     if (result.error) return res.status(result.status).json({ error: result.error });
+    void notifyMatches(getDb(), req.params.id, req.user.id,
+      avisosDeAvance(result.antes, result.bracket, { plata: col === 'bracket_plata', hoy: hoyArgentina() }));
     res.json({ ...result.saved, [col]: result.bracket });
   } catch (err) { next(err); }
 });

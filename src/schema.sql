@@ -398,7 +398,8 @@ ALTER TABLE IF EXISTS notifications ADD CONSTRAINT notifications_type_check
                   'friendly_updated','friendly_proposal','friendly_confirmed','friendly_cancelled','friendly_reminder',
                   'registration_refund_failed','commission_due','club_tournament_signup','join_request_decided',
                   'club_staff_invite','club_staff_joined','fixed_turn_created','fixed_turn_absence',
-                  'club_trial_ending','club_plan_request','club_plan_granted','club_plan_price'));
+                  'club_trial_ending','club_plan_request','club_plan_granted','club_plan_price',
+                  'match_scheduled'));
 
 -- Broadcasts de admin: lista de destinatarios cuando target = 'user' (varios usuarios).
 -- La tabla vive en migration_admin_broadcasts.sql; el IF EXISTS evita fallar si aún no se creó.
@@ -1578,3 +1579,6 @@ CREATE INDEX IF NOT EXISTS idx_club_closures_club ON club_closures(club_id, ends
 ALTER TABLE club_fixed_turn_skips ADD COLUMN IF NOT EXISTS closure_id TEXT REFERENCES club_closures(id) ON DELETE CASCADE;
 ALTER TABLE club_fixed_turn_skips DROP CONSTRAINT IF EXISTS club_fixed_turn_skips_kind_check;
 ALTER TABLE club_fixed_turn_skips ADD CONSTRAINT club_fixed_turn_skips_kind_check CHECK (kind IN ('salteada', 'aviso', 'liberada', 'cerrado'));
+
+-- Avisos de partido programado y cancha asignada: el jugador los apaga desde su perfil
+ALTER TABLE users ADD COLUMN IF NOT EXISTS notify_matches BOOLEAN NOT NULL DEFAULT true;

@@ -5,6 +5,7 @@ import { requireAuth } from '../middleware/auth.js';
 import { requireTournamentManage, requireScheduledManage } from '../middleware/access.js';
 import { MAX_PREVIA_MATCHES, countPairAppearances, pairKey, withdrawnTeamError, buildFacedMap } from '../lib/fixture.js';
 import { isIsoDate } from '../lib/ligaFechas.js';
+import { notifyMatches, deProgramado, tipoDeAviso, hoyArgentina } from '../lib/matchNotif.js';
 import { usaFechas, esCopa, validateCopaFecha } from '../lib/copa.js';
 
 const router = Router();
@@ -29,6 +30,11 @@ function normalizarHora(v) {
 function normalizarDia(v) {
   if (v == null || v === '') return null;
   return isIsoDate(v) ? v : undefined;
+}
+
+function avisar(sql, req, antes, ahora) {
+  const kind = tipoDeAviso(antes, ahora, hoyArgentina());
+  if (kind) void notifyMatches(sql, ahora.tournament_id, req.user.id, [deProgramado(ahora, kind)]);
 }
 
 const esTemporada = (ctx) => usaFechas(ctx);
@@ -140,6 +146,7 @@ router.post('/', requireAuth, requireTournamentManage, async (req, res, next) =>
       [court_id ?? null, tournamentId, uid(), team1[0], team1[1], team2[0], team2[1],
        court ?? null, hora, Number.isInteger(position) ? position : 0, temporada ? round : null, dia]
     );
+    avisar(sql, req, null, row);
     res.status(201).json(row);
   } catch (err) { next(err); }
 });
@@ -190,6 +197,9 @@ router.patch('/:id', requireAuth, requireScheduledManage, async (req, res, next)
     const tocaHora   = Object.hasOwn(req.body, 'scheduled_at');
     const tocaDia    = Object.hasOwn(req.body, 'scheduled_date');
     const tocaCanchaId = Object.hasOwn(req.body, 'court_id');
+    const [antes] = await sql`
+      SELECT *, scheduled_date::text AS scheduled_date FROM scheduled_matches WHERE id = ${req.params.id}
+    `;
     const [row] = await sql`
       UPDATE scheduled_matches SET
         team1_p1 = COALESCE(${cambiaEquipos ? team1[0] : null}, team1_p1),
@@ -210,6 +220,7 @@ router.patch('/:id', requireAuth, requireScheduledManage, async (req, res, next)
       RETURNING *, scheduled_date::text AS scheduled_date
     `;
     if (!row) return res.status(404).json({ error: 'Partido programado no encontrado' });
+    avisar(sql, req, antes, row);
     res.json(row);
   } catch (err) { next(err); }
 });
